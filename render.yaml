@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: kharcha-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install uv && uv sync --no-dev
+    startCommand: uv run uvicorn kharcha.api:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: KHARCHA_DB_PATH
+        value: /tmp/kharcha.db
+      - key: KHARCHA_CORS_ORIGINS
+        value: https://kharcha.vercel.app,http://localhost:3000

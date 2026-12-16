@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+.env
+.DS_Store
+node_modules/
+.next/
+tsconfig.tsbuildinfo
+next-env.d.ts
+data/private/
