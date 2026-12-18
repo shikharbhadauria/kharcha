@@ -1,12 +1,43 @@
+# Render blueprint for the Kharcha API. Database: Neon (or any Postgres) via DATABASE_URL.
+# See DEPLOY.md for the full step-by-step.
 services:
   - type: web
     name: kharcha-api
     runtime: python
+    plan: free
     rootDir: backend
-    buildCommand: pip install uv && uv sync --no-dev
-    startCommand: uv run uvicorn kharcha.api:app --host 0.0.0.0 --port $PORT
+    buildCommand: pip install uv && uv sync --no-dev --frozen
+    startCommand: uv run --no-sync uvicorn kharcha.api:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    healthCheckPath: /health
     envVars:
-      - key: KHARCHA_DB_PATH
-        value: /tmp/kharcha.db
+      - key: PYTHON_VERSION
+        value: "3.13.1"
+      - key: KHARCHA_ENV
+        value: production
+      - key: KHARCHA_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: PUBLIC_API_URL
+        sync: false # e.g. https://kharcha-api.onrender.com
+      - key: FRONTEND_URL
+        sync: false # e.g. https://kharcha.vercel.app
       - key: KHARCHA_CORS_ORIGINS
-        value: https://kharcha.vercel.app,http://localhost:3000
+        sync: false # same as FRONTEND_URL
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: CRON_SECRET
+        sync: false
+      # Pick at most one model provider (optional; without one the app runs rule-based):
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        sync: false
+      - key: KHARCHA_FAST_MODEL
+        sync: false
+      - key: KHARCHA_COACH_MODEL
+        sync: false

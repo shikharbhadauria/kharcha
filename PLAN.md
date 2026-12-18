@@ -50,6 +50,25 @@ Public demo runs on synthetic seed data. Real data stays local / per-user. Store
 | 9 (10 Dec) | MCP server, deploy, README with eval numbers + architecture diagram |
 | 10 (11 Dec) | Buffer, demo video, Razorpay form (submit by 12 Dec) |
 
+## Status (multi-user SaaS, 18 Dec 2026)
+
+Built, tested and pushed:
+- **Accounts:** Google sign-in or guest accounts. Sessions are HMAC-signed bearer tokens (`kharcha/auth.py`). Every table carries `user_id`, and `KharchaStore` instances are bound to one user.
+- **Database:** SQLite locally, Postgres via `DATABASE_URL` (`kharcha/db.py`, psycopg pool). Old SQLite files are migrated in place to user `local`.
+- **Gmail per user:** OAuth with `gmail.readonly`. Refresh tokens are stored Fernet-encrypted, and processed message ids are remembered (`gmail_seen`). Sync runs on app open (2-minute cooldown) and on `/cron/sync-all`, which the GitHub Actions schedule calls every 3 hours.
+- **SMS:** private per-user link `/ingest/sms/{token}` that can be rotated.
+- **Coach agent:** a provider-agnostic tool loop (`llm.run_agent`, Claude or OpenAI-compatible) over read-only tools (`agent/tools.py`). Every ₹ amount must match a tool result or `calculate`, with one self-correction retry, then a deterministic fallback.
+- **Watcher agent** (`agent/watcher.py`): code finds signals (spikes, subscriptions, large payments), and an agent decides what to send via `notify_user`, which rejects ungrounded amounts. Without an LLM, the top signals are sent as-is. Deduped by key.
+- **Frontend:** sign-in screen, Connect Gmail, alerts bell, account menu (SMS link, disconnect, clear data, delete account), and the coach shows which lookups it made.
+- **Deploy:** `render.yaml`, Vercel (root `frontend`), Neon, GitHub Actions cron. Steps are in DEPLOY.md.
+
+Not done / next:
+- Not deployed yet. It needs the owner's Neon, Render, Vercel and Google Cloud accounts (DEPLOY.md).
+- Isolation is enforced in app code. Postgres row-level security is not enabled yet.
+- No LLM key configured, so the agent paths are tested with scripted providers and mocked APIs, not live models.
+- Google Testing mode limits Gmail access to 7 days per grant and 100 test users. Going public needs restricted-scope verification.
+- Notifications are in-app only (no email or WhatsApp push yet). Billing (Razorpay) is not started.
+
 ## Status (health check, 16 Dec 2026)
 
 Built and working end to end (verified locally): `/ingest` (SMS/Gmail/paste/CSV), regex parser + LLM fallback,

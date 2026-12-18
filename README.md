@@ -4,12 +4,14 @@ Kharcha turns raw Indian bank, UPI, and card alerts into structured transactions
 
 **Core design rule:** *Regex first, LLM fallback; code computes, LLM explains.*
 
+It is multi-user: sign in with Google (or try it as a guest), connect Gmail read-only, forward bank SMS to a private link, and a **watcher agent** flags what matters after every sync. The **coach agent** answers questions by calling tools over your own data, and every rupee amount it writes must match a tool result. Deploy guide: [DEPLOY.md](DEPLOY.md).
+
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A["SMS Webhook<br/>(Tasker / iOS Shortcut)"] --> E["POST /ingest"]
-    B["Gmail (gmail.readonly)"] --> E
+    A["SMS forwarder<br/>(private per-user link)"] --> E["Ingest (per user)"]
+    B["Gmail (per-user OAuth,<br/>sync on open + every 3h)"] --> E
     C["Paste / Bank CSV"] --> E
     E --> F["Extract<br/>Regex -> Haiku JSON fallback"]
     F --> G["Dedupe + SQLite<br/>(Ref/UTR or +-10 min)"]
@@ -18,6 +20,8 @@ flowchart LR
     I --> J["Coach (Sonnet + Fact Guard)<br/>Validates cited amounts"]
     I --> K["Next.js Dashboard"]
     J --> K
+    I --> W["Watcher agent<br/>notify_user"]
+    W --> K
     I --> L["MCP Server<br/>list_transactions / spend_summary / ask_coach"]
     J --> L
 ```
@@ -55,11 +59,7 @@ cd backend
 uv run --no-sync uvicorn kharcha.api:app --reload --port 8000
 ```
 
-Optional environment variables:
-- `ANTHROPIC_API_KEY`: enables Haiku fallback extraction/categorization and Sonnet coaching (works deterministically without a key).
-- `KHARCHA_INGEST_TOKEN`: protects `POST /ingest` (`X-Ingest-Token` or `Authorization: Bearer`) for SMS forwarders.
-- `GMAIL_ACCESS_TOKEN` or (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`): enables `POST /ingest/gmail` (`gmail.readonly`).
-- `KHARCHA_DB_PATH`: override SQLite path (defaults to `data/kharcha.db`).
+All configuration is optional locally. Without it you get SQLite, guest sign-in and the rule-based coach. See `backend/.env.example` for every variable (Postgres `DATABASE_URL`, Google OAuth, `CRON_SECRET`, and Claude, Gemini or Ollama keys), and pass it with `--env-file .env`.
 
 ### 2. Frontend (Next.js Dashboard)
 
@@ -69,7 +69,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000` and click **Load Demo Data** to load 3 months of synthetic alerts, or use **Ingest Alerts / CSV** to test live extraction and inline **Fix-a-Tag** category overrides.
+Open `http://localhost:3000`, choose **Try it without an account**, then **Explore with demo data** to load 3 months of synthetic alerts. Or use **Add alerts** (paste or CSV) to test live extraction and inline **Fix-a-Tag** category overrides.
 
 ### 3. Tests
 
