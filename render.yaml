@@ -5,6 +5,7 @@ services:
     name: kharcha-api
     runtime: python
     plan: free
+    region: singapore
     rootDir: backend
     buildCommand: pip install uv && uv sync --no-dev --frozen
     startCommand: uv run --no-sync uvicorn kharcha.api:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
