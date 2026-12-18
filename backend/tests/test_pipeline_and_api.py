@@ -209,33 +209,39 @@ def test_csv_and_paste_ingestion(tmp_path: Path):
     assert store.count_transactions() == 3
 
 
-def test_api_endpoints_and_token_auth(tmp_path: Path, monkeypatch):
+def test_api_endpoints_with_guest_session(tmp_path: Path):
     store = KharchaStore(tmp_path / "api.db")
     app = create_app(store=store)
     client = TestClient(app)
 
     assert client.get("/health").status_code == 200
-    assert client.post("/seed").json()["created"] > 40
+    assert client.get("/transactions").status_code == 401  # sign-in required
 
-    monkeypatch.setenv("KHARCHA_INGEST_TOKEN", "secret-token")
-    payload = {
-        "source": "sms",
-        "raw_text": "Rs.310.00 spent on HDFC Bank Card x4821 at SWIGGY on 2026-12-16:12:00:00.",
-        "received_at": "2026-12-16T12:01:00",
-    }
-    assert client.post("/ingest", json=payload).status_code == 401
-    ok = client.post("/ingest", json=payload, headers={"X-Ingest-Token": "secret-token"})
+    session = client.post("/auth/guest").json()
+    headers = {"Authorization": f"Bearer {session['token']}"}
+    assert client.post("/seed", headers=headers).json()["created"] > 40
+
+    sms_url = session["user"]["sms_forward_url"]
+    sms_path = sms_url[sms_url.index("/ingest/sms/"):]
+    ok = client.post(
+        sms_path,
+        json={"text": "Rs.310.00 spent on HDFC Bank Card x4821 at SWIGGY on 2026-12-16:12:00:00.",
+              "received_at": "2026-12-16T12:01:00"},
+    )
     assert ok.status_code == 200 and ok.json()["status"] == "created"
+    assert client.post("/ingest/sms/not-a-real-token", json={"text": "x"}).status_code == 404
 
-    txns = client.get("/transactions", params={"month": "2026-12"}).json()
+    txns = client.get("/transactions", params={"month": "2026-12"}, headers=headers).json()
     assert len(txns) > 5
     first_id = txns[0]["id"]
-    patched = client.patch(f"/transactions/{first_id}/category", json={"category": "Shopping"})
+    patched = client.patch(f"/transactions/{first_id}/category", json={"category": "Shopping"}, headers=headers)
     assert patched.status_code == 200 and patched.json()["category"] == "Shopping"
 
-    ins = client.get("/insights", params={"month": "2026-12"})
+    ins = client.get("/insights", params={"month": "2026-12"}, headers=headers)
     assert ins.status_code == 200 and len(ins.json()["insights"]) >= 1
-    asked = client.post("/coach/ask", json={"question": "How much did I spend on food delivery?", "month": "2026-12"})
+    asked = client.post(
+        "/coach/ask", json={"question": "How much did I spend on food delivery?", "month": "2026-12"}, headers=headers
+    )
     assert asked.status_code == 200 and asked.json()["grounded"] is True
 
 

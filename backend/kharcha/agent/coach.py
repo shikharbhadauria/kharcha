@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
 from pydantic import BaseModel
 
+from kharcha.agent.tools import build_data_tools, grounded_numbers, ungrounded_amounts
 from kharcha.agent.graph import END, START, KharchaAgentState, StateGraph
 from kharcha.analytics import (
     SIP_ASSUMPTION,
@@ -17,9 +19,11 @@ from kharcha.analytics import (
     sip_future_value,
 )
 from kharcha.ingest.pipeline import ingest_alert
-from kharcha.llm import LLMProvider, get_llm_provider
+from kharcha.llm import AgentStep, LLMProvider, get_llm_provider
 from kharcha.models import RawAlert
 from kharcha.store import KharchaStore
+
+log = logging.getLogger("kharcha.coach")
 
 
 class CoachInsight(BaseModel):
@@ -39,13 +43,36 @@ class InsightsResponse(BaseModel):
     coach_mode: str  # "llm_grounded" or "deterministic"
 
 
+class AgentStepView(BaseModel):
+    tool: str
+    input: dict[str, Any]
+    ok: bool
+
+
 class CoachAnswer(BaseModel):
     month: str
     question: str
     answer: str
     numbers_used: dict[str, Any]
     grounded: bool
-    mode: str  # "llm_grounded" or "deterministic"
+    mode: str  # "agent" (tool-using LLM), "llm_grounded", or "deterministic"
+    steps: list[AgentStepView] = []
+
+
+COACH_SYSTEM = f"""You are Kharcha, a sharp, friendly personal-finance coach for someone in India.
+You answer questions about the user's own spending using tools that read their transactions.
+
+How to work:
+- Look things up before answering. Pick the tools the question needs (start with get_month_summary
+  for most questions; drill into get_transactions, compare_months or get_recurring when useful).
+- Every rupee amount you write must come from a tool result. For any sum, difference or yearly
+  figure, use the calculate tool first, then quote its result.
+- If the data can't answer the question, say so plainly instead of guessing.
+- SIP projections assume {SIP_ASSUMPTION}; mention that when you cite one.
+
+Answer in 2-5 short sentences of plain text (no markdown headings or tables). Use ₹ with Indian
+digit grouping (₹1,23,456). Be specific and practical: name merchants, categories and months.
+"""
 
 
 def _collect_allowed_numbers(summary: AnalyticsSummary) -> set[float]:
@@ -370,22 +397,33 @@ def answer_coach_question(
     }
 
     if provider.available and summary.txn_count > 0:
-        facts = summary.model_dump(exclude={"available_months"})
-        llm_reply = provider.complete_text(
-            "You are Kharcha, a sharp Indian personal-finance coach. Answer the user's question in 2-4 concise sentences "
-            "using ONLY numbers present in the computed analytics JSON. Never invent numbers. "
-            f"If referencing SIP projections, state the assumption: {SIP_ASSUMPTION}.",
-            f"Question: {question}\n\nComputed Analytics JSON:\n{json.dumps(facts)}",
-            role="coach",
+        def validate(text: str, steps: list[AgentStep]) -> str | None:
+            bad = ungrounded_amounts(text, grounded_numbers(steps))
+            if not bad:
+                return None
+            return (
+                f"These amounts in your answer don't appear in any tool result: {', '.join(bad)}. "
+                "Use the calculate tool for sums or differences, or drop those figures, then answer again."
+            )
+
+        user_msg = (
+            f"Question: {question}\n\nThe dashboard is showing {summary.month}; "
+            f"months with data: {', '.join(summary.available_months)}."
         )
-        if llm_reply and validate_grounded_numbers(llm_reply, summary):
+        try:
+            run = provider.run_agent(COACH_SYSTEM, user_msg, build_data_tools(store), role="coach", validate=validate)
+        except Exception:  # network/provider errors fall back to the deterministic coach
+            log.exception("coach agent failed; answering deterministically")
+            run = None
+        if run is not None and run.text and run.stop == "end_turn":
             return CoachAnswer(
                 month=summary.month,
                 question=question,
-                answer=llm_reply,
+                answer=run.text,
                 numbers_used=numbers_used,
                 grounded=True,
-                mode="llm_grounded",
+                mode="agent",
+                steps=[AgentStepView(tool=st.tool, input=st.input, ok=st.ok) for st in run.steps],
             )
 
     return CoachAnswer(
@@ -396,3 +434,4 @@ def answer_coach_question(
         grounded=True,
         mode="deterministic",
     )
+

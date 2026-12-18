@@ -1,16 +1,20 @@
-"""SQLite persistence, cross-channel deduplication, and remembered merchant rules."""
+"""Per-user persistence, cross-channel deduplication, and remembered merchant rules.
+
+Every query is scoped by ``self.user_id``; a store instance can only ever see one user's rows.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
-import sqlite3
+import secrets
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
+
+from pydantic import BaseModel
 
 from kharcha.categorize import bucket_for_category, normalize_merchant
 from kharcha.models import (
@@ -23,91 +27,34 @@ from kharcha.models import (
     TransactionRecord,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DB_PATH = REPO_ROOT / "data" / "kharcha.db"
+from kharcha.db import Conn, Database, get_database
+
+LOCAL_USER_ID = "local"
 DEDUPE_WINDOW = timedelta(minutes=10)
 
 
-def resolve_db_path(db_path: str | Path | None = None) -> Path:
-    if db_path is not None:
-        return Path(db_path)
-    env_path = os.getenv("KHARCHA_DB_PATH")
-    if env_path:
-        return Path(env_path)
-    return DEFAULT_DB_PATH
-
-
 class KharchaStore:
-    """Thread-safe SQLite store for transactions, dedupe logs, and user tag rules."""
+    """User-scoped store for transactions, dedupe logs, tag rules, and notifications."""
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
-        self.db_path = resolve_db_path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+    def __init__(
+        self,
+        db: Database | str | Path | None = None,
+        *,
+        user_id: str = LOCAL_USER_ID,
+    ) -> None:
+        self.db = db if isinstance(db, Database) else get_database(db)
+        self.user_id = user_id
+
+    def for_user(self, user_id: str) -> "KharchaStore":
+        return KharchaStore(self.db, user_id=user_id)
 
     @contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        try:
+    def _conn(self) -> Iterator[Conn]:
+        with self.db.connect() as conn:
             yield conn
-            conn.commit()
-        finally:
-            conn.close()
-
-    def _init_schema(self) -> None:
-        with self._conn() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS transactions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    amount TEXT NOT NULL,
-                    direction TEXT NOT NULL,
-                    channel TEXT NOT NULL,
-                    merchant TEXT,
-                    merchant_norm TEXT NOT NULL DEFAULT '',
-                    account_last4 TEXT,
-                    ref TEXT,
-                    occurred_at TEXT NOT NULL,
-                    received_at TEXT NOT NULL,
-                    sources_json TEXT NOT NULL,
-                    parser TEXT NOT NULL,
-                    confidence REAL NOT NULL,
-                    category TEXT NOT NULL,
-                    bucket TEXT NOT NULL,
-                    category_source TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_txn_ref ON transactions(ref);
-                CREATE INDEX IF NOT EXISTS idx_txn_occurred ON transactions(occurred_at);
-                CREATE INDEX IF NOT EXISTS idx_txn_category ON transactions(category);
-
-                CREATE TABLE IF NOT EXISTS merchant_rules (
-                    merchant_norm TEXT PRIMARY KEY,
-                    category TEXT NOT NULL,
-                    bucket TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS ingest_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    source TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    txn_id INTEGER,
-                    received_at TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    FOREIGN KEY (txn_id) REFERENCES transactions(id) ON DELETE SET NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_ingest_fingerprint ON ingest_logs(fingerprint);
-                """
-            )
 
     @staticmethod
-    def _row_to_record(row: sqlite3.Row) -> TransactionRecord:
+    def _row_to_record(row: Any) -> TransactionRecord:
         sources = [Source(s) for s in json.loads(row["sources_json"])]
         return TransactionRecord(
             id=row["id"],
@@ -136,7 +83,9 @@ class KharchaStore:
 
     def get_user_rules(self) -> dict[str, tuple[str, Bucket]]:
         with self._conn() as conn:
-            rows = conn.execute("SELECT merchant_norm, category, bucket FROM merchant_rules").fetchall()
+            rows = conn.execute(
+                "SELECT merchant_norm, category, bucket FROM merchant_rules WHERE user_id = ?", (self.user_id,)
+            ).fetchall()
         return {row["merchant_norm"]: (row["category"], Bucket(row["bucket"])) for row in rows}
 
     def save_user_rule(self, merchant: str, category: str) -> None:
@@ -148,30 +97,30 @@ class KharchaStore:
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT INTO merchant_rules (merchant_norm, category, bucket, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(merchant_norm) DO UPDATE SET
+                INSERT INTO merchant_rules (user_id, merchant_norm, category, bucket, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, merchant_norm) DO UPDATE SET
                     category = excluded.category,
                     bucket = excluded.bucket,
                     updated_at = excluded.updated_at
                 """,
-                (norm, category, bucket.value, now),
+                (self.user_id, norm, category, bucket.value, now),
             )
 
     def _find_duplicate(
         self,
-        conn: sqlite3.Connection,
+        conn: Conn,
         parsed: ParsedTxn,
         raw: RawAlert,
-    ) -> sqlite3.Row | None:
+    ) -> Any | None:
         amt_val = parsed.amount
         dir_val = parsed.direction.value
 
         # 1. Exact ref + amount + direction match
         if parsed.ref:
             rows = conn.execute(
-                "SELECT * FROM transactions WHERE ref = ? AND direction = ?",
-                (parsed.ref, dir_val),
+                "SELECT * FROM transactions WHERE user_id = ? AND ref = ? AND direction = ?",
+                (self.user_id, parsed.ref, dir_val),
             ).fetchall()
             for row in rows:
                 if Decimal(row["amount"]) == amt_val:
@@ -179,9 +128,11 @@ class KharchaStore:
 
         # 2. Same amount + direction within +-10 minutes
         anchor = parsed.occurred_at or raw.received_at
+        lo = (anchor - timedelta(days=1)).replace(tzinfo=None).isoformat(timespec="seconds")
+        hi = (anchor + timedelta(days=1)).replace(tzinfo=None).isoformat(timespec="seconds")
         candidates = conn.execute(
-            "SELECT * FROM transactions WHERE direction = ?",
-            (dir_val,),
+            "SELECT * FROM transactions WHERE user_id = ? AND direction = ? AND occurred_at BETWEEN ? AND ?",
+            (self.user_id, dir_val, lo, hi),
         ).fetchall()
         new_norm = normalize_merchant(parsed.merchant)
 
@@ -192,8 +143,8 @@ class KharchaStore:
             existing_received = datetime.fromisoformat(row["received_at"])
             # Compare occurred_at if both have non-midnight timestamps or match exactly;
             # also check received_at proximity for SMS + Gmail arriving together.
-            delta_occurred = abs((anchor - existing_occurred).total_seconds())
-            delta_received = abs((raw.received_at - existing_received).total_seconds())
+            delta_occurred = abs((anchor.replace(tzinfo=None) - existing_occurred).total_seconds())
+            delta_received = abs((raw.received_at.replace(tzinfo=None) - existing_received).total_seconds())
             within_window = delta_occurred <= DEDUPE_WINDOW.total_seconds() or (
                 delta_received <= DEDUPE_WINDOW.total_seconds()
                 and existing_occurred.date() == anchor.date()
@@ -247,7 +198,7 @@ class KharchaStore:
                     """
                     UPDATE transactions
                     SET sources_json = ?, ref = ?, account_last4 = ?, merchant = ?, merchant_norm = ?
-                    WHERE id = ?
+                    WHERE id = ? AND user_id = ?
                     """,
                     (
                         json.dumps(sources),
@@ -256,11 +207,12 @@ class KharchaStore:
                         merged_merchant,
                         merged_norm,
                         dup["id"],
+                        self.user_id,
                     ),
                 )
                 conn.execute(
-                    "INSERT INTO ingest_logs (source, status, txn_id, received_at, fingerprint) VALUES (?, ?, ?, ?, ?)",
-                    (raw.source.value, "deduped", dup["id"], received_at.isoformat(timespec="seconds"), fp),
+                    "INSERT INTO ingest_logs (user_id, source, status, txn_id, received_at, fingerprint) VALUES (?, ?, ?, ?, ?, ?)",
+                    (self.user_id, raw.source.value, "deduped", dup["id"], received_at.isoformat(timespec="seconds"), fp),
                 )
                 updated = conn.execute("SELECT * FROM transactions WHERE id = ?", (dup["id"],)).fetchone()
                 return self._row_to_record(updated), True
@@ -269,12 +221,14 @@ class KharchaStore:
             cur = conn.execute(
                 """
                 INSERT INTO transactions (
-                    amount, direction, channel, merchant, merchant_norm, account_last4, ref,
+                    user_id, amount, direction, channel, merchant, merchant_norm, account_last4, ref,
                     occurred_at, received_at, sources_json, parser, confidence,
                     category, bucket, category_source, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
                 """,
                 (
+                    self.user_id,
                     str(parsed.amount),
                     parsed.direction.value,
                     parsed.channel.value,
@@ -293,10 +247,10 @@ class KharchaStore:
                     now_str,
                 ),
             )
-            txn_id = cur.lastrowid
+            txn_id = cur.fetchone()["id"]
             conn.execute(
-                "INSERT INTO ingest_logs (source, status, txn_id, received_at, fingerprint) VALUES (?, ?, ?, ?, ?)",
-                (raw.source.value, "created", txn_id, received_at.isoformat(timespec="seconds"), fp),
+                "INSERT INTO ingest_logs (user_id, source, status, txn_id, received_at, fingerprint) VALUES (?, ?, ?, ?, ?, ?)",
+                (self.user_id, raw.source.value, "created", txn_id, received_at.isoformat(timespec="seconds"), fp),
             )
             created = conn.execute("SELECT * FROM transactions WHERE id = ?", (txn_id,)).fetchone()
             return self._row_to_record(created), False
@@ -305,8 +259,8 @@ class KharchaStore:
         fp = self._fingerprint(raw)
         with self._conn() as conn:
             conn.execute(
-                "INSERT INTO ingest_logs (source, status, txn_id, received_at, fingerprint) VALUES (?, ?, NULL, ?, ?)",
-                (raw.source.value, "ignored", raw.received_at.replace(tzinfo=None).isoformat(timespec="seconds"), fp),
+                "INSERT INTO ingest_logs (user_id, source, status, txn_id, received_at, fingerprint) VALUES (?, ?, ?, NULL, ?, ?)",
+                (self.user_id, raw.source.value, "ignored", raw.received_at.replace(tzinfo=None).isoformat(timespec="seconds"), fp),
             )
 
     def list_transactions(
@@ -319,8 +273,8 @@ class KharchaStore:
         q: str | None = None,
         limit: int = 500,
     ) -> list[TransactionRecord]:
-        clauses: list[str] = []
-        params: list[object] = []
+        clauses: list[str] = ["user_id = ?"]
+        params: list[object] = [self.user_id]
 
         if month and month.lower() != "all":
             clauses.append("substr(occurred_at, 1, 7) = ?")
@@ -339,7 +293,7 @@ class KharchaStore:
             like = f"%{q.strip().upper()}%"
             params.extend([like, like, like])
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         sql = f"SELECT * FROM transactions {where} ORDER BY occurred_at DESC, id DESC LIMIT ?"
         params.append(limit)
 
@@ -356,12 +310,14 @@ class KharchaStore:
     ) -> TransactionRecord | None:
         bucket = bucket_for_category(category)
         with self._conn() as conn:
-            row = conn.execute("SELECT * FROM transactions WHERE id = ?", (txn_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM transactions WHERE id = ? AND user_id = ?", (txn_id, self.user_id)
+            ).fetchone()
             if row is None:
                 return None
             conn.execute(
-                "UPDATE transactions SET category = ?, bucket = ?, category_source = 'user' WHERE id = ?",
-                (category, bucket.value, txn_id),
+                "UPDATE transactions SET category = ?, bucket = ?, category_source = 'user' WHERE id = ? AND user_id = ?",
+                (category, bucket.value, txn_id, self.user_id),
             )
             merchant = row["merchant"]
             if remember_merchant and merchant:
@@ -370,14 +326,14 @@ class KharchaStore:
                     now = datetime.now().isoformat(timespec="seconds")
                     conn.execute(
                         """
-                        INSERT INTO merchant_rules (merchant_norm, category, bucket, updated_at)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(merchant_norm) DO UPDATE SET
+                        INSERT INTO merchant_rules (user_id, merchant_norm, category, bucket, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id, merchant_norm) DO UPDATE SET
                             category = excluded.category,
                             bucket = excluded.bucket,
                             updated_at = excluded.updated_at
                         """,
-                        (norm, category, bucket.value, now),
+                        (self.user_id, norm, category, bucket.value, now),
                     )
             updated = conn.execute("SELECT * FROM transactions WHERE id = ?", (txn_id,)).fetchone()
         return self._row_to_record(updated)
@@ -385,19 +341,229 @@ class KharchaStore:
     def available_months(self) -> list[str]:
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT DISTINCT substr(occurred_at, 1, 7) AS m FROM transactions ORDER BY m DESC"
+                "SELECT DISTINCT substr(occurred_at, 1, 7) AS m FROM transactions WHERE user_id = ? ORDER BY m DESC",
+                (self.user_id,),
             ).fetchall()
         return [r["m"] for r in rows if r["m"]]
 
     def count_transactions(self) -> int:
         with self._conn() as conn:
-            row = conn.execute("SELECT COUNT(*) AS c FROM transactions").fetchone()
+            row = conn.execute("SELECT COUNT(*) AS c FROM transactions WHERE user_id = ?", (self.user_id,)).fetchone()
         return int(row["c"]) if row else 0
 
     def ingest_stats(self) -> dict[str, int]:
         with self._conn() as conn:
-            rows = conn.execute("SELECT status, COUNT(*) AS c FROM ingest_logs GROUP BY status").fetchall()
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS c FROM ingest_logs WHERE user_id = ? GROUP BY status", (self.user_id,)
+            ).fetchall()
         stats = {"created": 0, "deduped": 0, "ignored": 0}
         for r in rows:
             stats[r["status"]] = int(r["c"])
         return stats
+
+    # ------------------------------------------------------------------ gmail dedupe
+    def filter_unseen_gmail(self, message_ids: list[str]) -> list[str]:
+        if not message_ids:
+            return []
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT message_id FROM gmail_seen WHERE user_id = ? AND message_id IN ({','.join('?' * len(message_ids))})",
+                (self.user_id, *message_ids),
+            ).fetchall()
+        seen = {r["message_id"] for r in rows}
+        return [m for m in message_ids if m not in seen]
+
+    def mark_gmail_seen(self, message_id: str) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO gmail_seen (user_id, message_id, seen_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, message_id) DO NOTHING",
+                (self.user_id, message_id, now),
+            )
+
+    # ------------------------------------------------------------------ notifications
+    def add_notification(self, *, key: str, title: str, body: str, severity: str, source: str) -> Notification | None:
+        """Insert a notification unless one with the same dedupe key already exists."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            row = conn.execute(
+                "INSERT INTO notifications (user_id, dedupe_key, title, body, severity, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, dedupe_key) DO NOTHING RETURNING *",
+                (self.user_id, key[:200], title[:200], body[:1000], severity, source, now),
+            ).fetchone()
+        return _row_to_notification(row) if row else None
+
+    def has_notification(self, key: str) -> bool:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT 1 AS x FROM notifications WHERE user_id = ? AND dedupe_key = ?", (self.user_id, key[:200])
+            ).fetchone()
+        return row is not None
+
+    def list_notifications(self, *, limit: int = 30) -> list[Notification]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+                (self.user_id, limit),
+            ).fetchall()
+        return [_row_to_notification(r) for r in rows]
+
+    def mark_notifications_read(self, notification_id: int | None = None) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            if notification_id is None:
+                conn.execute(
+                    "UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL", (now, self.user_id)
+                )
+            else:
+                conn.execute(
+                    "UPDATE notifications SET read_at = ? WHERE user_id = ? AND id = ?",
+                    (now, self.user_id, notification_id),
+                )
+
+    # ------------------------------------------------------------------ account
+    def delete_all_data(self) -> None:
+        with self._conn() as conn:
+            for table in ("transactions", "merchant_rules", "ingest_logs", "gmail_seen", "notifications"):
+                conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (self.user_id,))
+
+
+class Notification(BaseModel):
+    id: int
+    title: str
+    body: str
+    severity: str
+    source: str
+    created_at: datetime
+    read: bool
+
+
+def _row_to_notification(row: Any) -> Notification:
+    return Notification(
+        id=row["id"],
+        title=row["title"],
+        body=row["body"],
+        severity=row["severity"],
+        source=row["source"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+        read=row["read_at"] is not None,
+    )
+
+
+class User(BaseModel):
+    id: str
+    email: str | None = None
+    name: str | None = None
+    is_guest: bool = False
+    gmail_connected: bool = False
+    gmail_email: str | None = None
+    gmail_last_sync_at: datetime | None = None
+    sms_token: str
+    created_at: datetime
+
+
+def _row_to_user(row: Any) -> User:
+    return User(
+        id=row["id"],
+        email=row["email"],
+        name=row["name"],
+        is_guest=bool(row["is_guest"]),
+        gmail_connected=bool(row["gmail_refresh_token_enc"]),
+        gmail_email=row["gmail_email"],
+        gmail_last_sync_at=datetime.fromisoformat(row["gmail_last_sync_at"]) if row["gmail_last_sync_at"] else None,
+        sms_token=row["sms_token"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
+
+
+class UserStore:
+    """Accounts: Google sign-in, guest accounts, encrypted Gmail tokens, SMS forwarding tokens."""
+
+    def __init__(self, db: Database | str | Path | None = None) -> None:
+        self.db = db if isinstance(db, Database) else get_database(db)
+
+    def _one(self, sql: str, params: tuple) -> User | None:
+        with self.db.connect() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return _row_to_user(row) if row else None
+
+    def get(self, user_id: str) -> User | None:
+        return self._one("SELECT * FROM users WHERE id = ?", (user_id,))
+
+    def get_by_sms_token(self, token: str) -> User | None:
+        return self._one("SELECT * FROM users WHERE sms_token = ?", (token,))
+
+    def create(self, *, email: str | None = None, name: str | None = None, google_sub: str | None = None,
+               is_guest: bool = False) -> User:
+        user_id = secrets.token_hex(12)
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.db.connect() as conn:
+            conn.execute(
+                "INSERT INTO users (id, email, name, google_sub, is_guest, sms_token, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (user_id, email, name, google_sub, int(is_guest), secrets.token_urlsafe(18), now),
+            )
+        user = self.get(user_id)
+        assert user is not None
+        return user
+
+    def upsert_google_user(self, *, google_sub: str, email: str, name: str | None) -> User:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM users WHERE google_sub = ? OR email = ? ORDER BY google_sub IS NULL LIMIT 1",
+                (google_sub, email),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE users SET google_sub = ?, email = ?, name = COALESCE(?, name), is_guest = 0 WHERE id = ?",
+                    (google_sub, email, name, row["id"]),
+                )
+                user_id = row["id"]
+            else:
+                user_id = None
+        if user_id is None:
+            return self.create(email=email, name=name, google_sub=google_sub)
+        user = self.get(user_id)
+        assert user is not None
+        return user
+
+    def set_gmail(self, user_id: str, *, refresh_token_enc: str | None, gmail_email: str | None) -> None:
+        now = datetime.now().isoformat(timespec="seconds") if refresh_token_enc else None
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE users SET gmail_refresh_token_enc = ?, gmail_email = ?, gmail_connected_at = ? WHERE id = ?",
+                (refresh_token_enc, gmail_email, now, user_id),
+            )
+
+    def get_gmail_token_enc(self, user_id: str) -> str | None:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT gmail_refresh_token_enc FROM users WHERE id = ?", (user_id,)).fetchone()
+        return row["gmail_refresh_token_enc"] if row else None
+
+    def touch_gmail_sync(self, user_id: str) -> None:
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE users SET gmail_last_sync_at = ? WHERE id = ?",
+                (datetime.now().isoformat(timespec="seconds"), user_id),
+            )
+
+    def rotate_sms_token(self, user_id: str) -> User | None:
+        with self.db.connect() as conn:
+            conn.execute("UPDATE users SET sms_token = ? WHERE id = ?", (secrets.token_urlsafe(18), user_id))
+        return self.get(user_id)
+
+    def gmail_user_ids(self) -> list[str]:
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT id FROM users WHERE gmail_refresh_token_enc IS NOT NULL").fetchall()
+        return [r["id"] for r in rows]
+
+    def all_user_ids(self) -> list[str]:
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT id FROM users").fetchall()
+        return [r["id"] for r in rows]
+
+    def delete(self, user_id: str) -> None:
+        KharchaStore(self.db, user_id=user_id).delete_all_data()
+        with self.db.connect() as conn:
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
