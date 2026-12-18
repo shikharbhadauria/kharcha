@@ -167,6 +167,10 @@ class Database:
                 url,
                 min_size=1,
                 max_size=int(os.getenv("KHARCHA_DB_POOL_SIZE", "5")),
+                # Serverless Postgres (Neon) drops idle connections when it scales to
+                # zero; test each connection before handing it out and recycle idle ones.
+                check=ConnectionPool.check_connection,
+                max_idle=120,
                 kwargs={"row_factory": dict_row, "autocommit": False},
                 open=True,
             )
