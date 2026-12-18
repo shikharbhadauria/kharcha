@@ -1,57 +1,111 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
-  Database,
+  BadgeCheck,
+  ChevronDown,
+  ClipboardPaste,
+  FileSpreadsheet,
+  Lightbulb,
+  Loader2,
   Mail,
   MessageSquareText,
+  PiggyBank,
   Plus,
-  RefreshCw,
+  Repeat,
   Search,
+  SendHorizontal,
+  ShieldCheck,
   Sparkles,
+  TrendingDown,
   TrendingUp,
   Upload,
   X,
 } from "lucide-react";
 import {
+  AnalyticsSummary,
   Bucket,
   CategoryOption,
   CoachAnswer,
+  CoachInsight,
   InsightsResponse,
   TransactionRecord,
   formatINR,
   formatLakh,
   kharchaApi,
 } from "@/lib/api";
+import { MonthPoint, RingMeter, SpendTrendChart, SplitBar, monthLabel } from "@/components/charts";
 
-const BUCKET_STYLES: Record<Bucket, string> = {
-  needs: "bg-slate-100 text-slate-700 border-slate-200",
-  wants: "bg-amber-50 text-amber-800 border-amber-200",
-  avoidable: "bg-rose-50 text-rose-700 border-rose-200",
-  income: "bg-emerald-50 text-emerald-700 border-emerald-200",
-  transfer: "bg-indigo-50 text-indigo-700 border-indigo-200",
+const BUCKET_PILL: Record<Bucket, string> = {
+  needs: "bg-blue-50 text-blue-700 ring-blue-200",
+  wants: "bg-teal-50 text-teal-700 ring-teal-200",
+  avoidable: "bg-orange-50 text-orange-700 ring-orange-200",
+  income: "bg-emerald-50 text-emerald-700 ring-emerald-200",
+  transfer: "bg-zinc-100 text-zinc-700 ring-zinc-200",
 };
 
-const SEVERITY_STYLES: Record<string, string> = {
-  warning: "border-amber-300 bg-amber-50/70",
-  opportunity: "border-emerald-300 bg-emerald-50/70",
-  positive: "border-teal-200 bg-teal-50/60",
-  info: "border-slate-200 bg-white",
+const INSIGHT_STYLE: Record<CoachInsight["severity"], { icon: React.ElementType; tile: string; label: string }> = {
+  warning: { icon: AlertTriangle, tile: "bg-amber-100 text-amber-700", label: "Watch" },
+  opportunity: { icon: TrendingUp, tile: "bg-emerald-100 text-emerald-700", label: "Opportunity" },
+  positive: { icon: BadgeCheck, tile: "bg-teal-100 text-teal-700", label: "On track" },
+  info: { icon: Lightbulb, tile: "bg-zinc-100 text-zinc-600", label: "Info" },
 };
 
 const QUICK_PROMPTS = [
   "What if I SIP my food delivery spend?",
   "What spiked vs my 3-month average?",
-  "Summarize my recurring subscriptions",
-  "How is my savings rate looking?",
+  "Summarize my subscriptions",
+  "How is my savings rate?",
 ];
+
+const SAMPLE_ALERTS = `Rs.450.00 spent on HDFC Bank Card x4821 at SWIGGY on 2026-12-01:20:15:32. Not You? Call 18002586161
+
+Sent Rs.250.00 From HDFC Bank A/C *4821 To ZOMATO On 01/12/26 Ref 433512345678
+
+Your OTP for transaction is 482913. Do not share it with anyone.`;
+
+const MERCHANT_TINTS = [
+  "bg-zinc-100 text-zinc-700",
+  "bg-stone-100 text-stone-700",
+  "bg-slate-100 text-slate-700",
+  "bg-neutral-100 text-neutral-700",
+];
+
+function initials(name: string | null): string {
+  if (!name) return "?";
+  const clean = name.replace(/@.*/, "").replace(/[^A-Za-z0-9 ]+/g, " ").trim();
+  const parts = clean.split(/\s+/).filter(Boolean);
+  return ((parts[0]?.[0] ?? "?") + (parts[1]?.[0] ?? "")).toUpperCase();
+}
+
+function prettyMerchant(name: string | null): string {
+  if (!name) return "Unknown merchant";
+  if (name.includes("@")) return name;
+  return name
+    .toLowerCase()
+    .replace(/\b([a-z])/g, (m) => m.toUpperCase())
+    .replace(/\b(Upi|Neft|Imps|Rtgs|Ltd|Pvt|Sip|Emi)\b/g, (m) => m.toUpperCase());
+}
+
+function dayLabel(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  return d.toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" });
+}
+
+interface ChatTurn {
+  question: string;
+  answer?: CoachAnswer;
+  pending?: boolean;
+}
 
 export default function Dashboard() {
   const [selectedMonth, setSelectedMonth] = useState<string>("");
   const [insightsData, setInsightsData] = useState<InsightsResponse | null>(null);
+  const [trend, setTrend] = useState<MonthPoint[]>([]);
   const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
   const [categories, setCategories] = useState<CategoryOption[]>([]);
   const [categoryFilter, setCategoryFilter] = useState<string>("");
@@ -60,15 +114,15 @@ export default function Dashboard() {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Coach Q&A state
   const [question, setQuestion] = useState<string>("");
-  const [coachReply, setCoachReply] = useState<CoachAnswer | null>(null);
-  const [askingCoach, setAskingCoach] = useState<boolean>(false);
+  const [chat, setChat] = useState<ChatTurn[]>([]);
+  const chatEndRef = useRef<HTMLDivElement>(null);
 
-  // Ingest modal state
   const [ingestOpen, setIngestOpen] = useState<boolean>(false);
+  const [ingestTab, setIngestTab] = useState<"paste" | "csv">("paste");
   const [pasteText, setPasteText] = useState<string>("");
   const [ingesting, setIngesting] = useState<boolean>(false);
+  const [seeding, setSeeding] = useState<boolean>(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -88,15 +142,31 @@ export default function Dashboard() {
         if (!categories.length) setCategories(cats);
         setInsightsData(ins);
         const activeMonth = targetMonth || ins.month;
-        if (!selectedMonth && activeMonth) {
-          setSelectedMonth(activeMonth);
-        }
-        const txns = await kharchaApi.getTransactions({
-          month: activeMonth && activeMonth !== "all" ? activeMonth : undefined,
-          category: categoryFilter || undefined,
-          q: searchQuery || undefined,
-        });
+        if (!selectedMonth && activeMonth) setSelectedMonth(activeMonth);
+
+        const months = [...ins.analytics.available_months].slice(0, 6).reverse();
+        const [txns, monthly] = await Promise.all([
+          kharchaApi.getTransactions({
+            month: activeMonth && activeMonth !== "all" ? activeMonth : undefined,
+            category: categoryFilter || undefined,
+            q: searchQuery || undefined,
+          }),
+          Promise.all(
+            months.map((m) =>
+              m === ins.analytics.month ? Promise.resolve(ins.analytics) : kharchaApi.getAnalytics(m)
+            )
+          ),
+        ]);
         setTransactions(txns);
+        setTrend(
+          monthly.map((a: AnalyticsSummary) => ({
+            month: a.month,
+            needs: a.bucket_split.needs,
+            wants: a.bucket_split.wants,
+            avoidable: a.bucket_split.avoidable,
+            income: a.income,
+          }))
+        );
       } catch (err) {
         setError(err instanceof Error ? err.message : "Could not reach Kharcha backend API");
       } finally {
@@ -107,24 +177,32 @@ export default function Dashboard() {
   );
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    const t = setTimeout(() => loadData(), searchQuery ? 250 : 0);
+    return () => clearTimeout(t);
+  }, [loadData, searchQuery]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [chat]);
 
   const handleSeedDemo = async () => {
+    setSeeding(true);
     try {
       const res = await kharchaApi.seedDemo(false);
-      showToast(`Loaded demo data: ${res.created} created, ${res.deduped} deduped.`);
+      showToast(`Loaded demo data: ${res.created} transactions, ${res.deduped} duplicates merged.`);
       setSelectedMonth("");
       await loadData("");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed to load demo data");
+    } finally {
+      setSeeding(false);
     }
   };
 
   const handleSyncGmail = async () => {
     try {
       const res = await kharchaApi.syncGmail();
-      showToast(res.message);
+      showToast(res.configured ? res.message : "Gmail isn't connected yet. Add OAuth credentials on the backend.");
       if (res.created > 0) await loadData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Gmail sync failed");
@@ -134,7 +212,7 @@ export default function Dashboard() {
   const handleFixTag = async (txnId: number, newCategory: string) => {
     try {
       const updated = await kharchaApi.updateCategory(txnId, newCategory);
-      showToast(`Tagged ${updated.merchant || "transaction"} -> ${newCategory} (rule remembered)`);
+      showToast(`${prettyMerchant(updated.merchant)} is now ${newCategory}. Future alerts will follow.`);
       await loadData();
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed to update category");
@@ -144,15 +222,14 @@ export default function Dashboard() {
   const handleAskCoach = async (promptText?: string) => {
     const q = (promptText ?? question).trim();
     if (!q) return;
-    setAskingCoach(true);
+    setQuestion("");
+    setChat((c) => [...c, { question: q, pending: true }]);
     try {
-      const ans = await kharchaApi.askCoach(q, selectedMonth || undefined);
-      setCoachReply(ans);
-      if (!promptText) setQuestion("");
+      const ans = await kharchaApi.askCoach(q, selectedMonth && selectedMonth !== "all" ? selectedMonth : undefined);
+      setChat((c) => c.map((t, i) => (i === c.length - 1 ? { question: q, answer: ans } : t)));
     } catch (err) {
+      setChat((c) => c.slice(0, -1));
       showToast(err instanceof Error ? err.message : "Coach request failed");
-    } finally {
-      setAskingCoach(false);
     }
   };
 
@@ -162,10 +239,11 @@ export default function Dashboard() {
     setIngesting(true);
     try {
       const res = await kharchaApi.ingestPaste(pasteText);
-      showToast(`Ingested ${res.total}: ${res.created} created, ${res.deduped} deduped, ${res.ignored} ignored.`);
+      showToast(`Read ${res.total} alerts: ${res.created} added, ${res.deduped} duplicates, ${res.ignored} skipped.`);
       setPasteText("");
       setIngestOpen(false);
-      await loadData();
+      setSelectedMonth("");
+      await loadData("");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Paste ingest failed");
     } finally {
@@ -179,9 +257,10 @@ export default function Dashboard() {
     setIngesting(true);
     try {
       const res = await kharchaApi.ingestCsv(file);
-      showToast(`CSV imported ${res.total} rows: ${res.created} created, ${res.deduped} deduped.`);
+      showToast(`Imported ${res.total} rows: ${res.created} added, ${res.deduped} duplicates.`);
       setIngestOpen(false);
-      await loadData();
+      setSelectedMonth("");
+      await loadData("");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "CSV upload failed");
     } finally {
@@ -191,240 +270,343 @@ export default function Dashboard() {
   };
 
   const analytics = insightsData?.analytics;
+  const hasData = !!analytics && (analytics.txn_count > 0 || analytics.available_months.length > 0);
+  const isAllMonths = selectedMonth === "all";
+
+  const prevSpend = useMemo(() => {
+    if (!analytics || isAllMonths) return null;
+    const idx = trend.findIndex((p) => p.month === analytics.month);
+    if (idx <= 0) return null;
+    const p = trend[idx - 1];
+    return p.needs + p.wants + p.avoidable;
+  }, [trend, analytics, isAllMonths]);
+
+  const spendDeltaPct =
+    analytics && prevSpend ? Math.round(((analytics.total_spend - prevSpend) / prevSpend) * 100) : null;
+
+  const groupedTxns = useMemo(() => {
+    const groups: { day: string; items: TransactionRecord[] }[] = [];
+    for (const t of transactions) {
+      const day = t.occurred_at.slice(0, 10);
+      const last = groups[groups.length - 1];
+      if (last && last.day === day) last.items.push(t);
+      else groups.push({ day, items: [t] });
+    }
+    return groups;
+  }, [transactions]);
+
   const maxCatAmt = analytics?.categories.reduce((m, c) => Math.max(m, c.amount), 0) || 1;
+  const topSip = analytics?.sip_opportunities[0];
 
   return (
-    <div className="min-h-screen bg-[#f6f8f7] text-slate-900">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-600 font-bold text-white shadow-sm">
+    <div className="min-h-screen bg-[#f7f7f5] text-zinc-900">
+      {/* Header */}
+      <header className="sticky top-0 z-30 border-b border-zinc-200/70 bg-[#f7f7f5]/85 backdrop-blur-md">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-emerald-700 text-base font-bold text-white shadow-sm shadow-emerald-900/20">
               ₹
             </div>
-            <div>
-              <h1 className="text-lg font-semibold tracking-tight text-slate-900">Kharcha</h1>
-              <p className="text-xs text-slate-500">AI Expense Agent · Code computes, LLM coaches</p>
+            <div className="leading-tight">
+              <p className="text-[15px] font-semibold tracking-tight">Kharcha</p>
+              <p className="hidden text-[11px] text-zinc-500 sm:block">Your money, explained</p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {analytics && analytics.available_months.length > 0 && (
-              <select
-                aria-label="Select month"
-                value={selectedMonth}
-                onChange={(e) => setSelectedMonth(e.target.value)}
-                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 shadow-sm focus:border-emerald-500 focus:outline-none"
+          {hasData && analytics && (
+            <nav className="hidden items-center gap-1 rounded-full border border-zinc-200 bg-white p-1 shadow-sm md:flex">
+              {[...analytics.available_months].slice(0, 6).reverse().map((m) => (
+                <button
+                  key={m}
+                  onClick={() => setSelectedMonth(m)}
+                  className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                    selectedMonth === m ? "bg-zinc-900 text-white shadow-sm" : "text-zinc-600 hover:bg-zinc-100"
+                  }`}
+                >
+                  {monthLabel(m)}
+                </button>
+              ))}
+              <button
+                onClick={() => setSelectedMonth("all")}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                  isAllMonths ? "bg-zinc-900 text-white shadow-sm" : "text-zinc-600 hover:bg-zinc-100"
+                }`}
               >
-                {analytics.available_months.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-                <option value="all">All months</option>
-              </select>
-            )}
+                All
+              </button>
+            </nav>
+          )}
 
+          <div className="flex items-center gap-2">
+            {hasData && analytics && (
+              <div className="relative md:hidden">
+                <select
+                  aria-label="Select month"
+                  value={selectedMonth}
+                  onChange={(e) => setSelectedMonth(e.target.value)}
+                  className="appearance-none rounded-full border border-zinc-200 bg-white py-1.5 pl-3 pr-7 text-xs font-medium shadow-sm"
+                >
+                  {analytics.available_months.map((m) => (
+                    <option key={m} value={m}>
+                      {monthLabel(m, "long")}
+                    </option>
+                  ))}
+                  <option value="all">All months</option>
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2 top-2 h-3.5 w-3.5 text-zinc-400" />
+              </div>
+            )}
             <button
               onClick={handleSyncGmail}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 shadow-sm hover:bg-slate-50"
+              title="Sync bank alerts from Gmail"
+              className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-sm transition hover:bg-zinc-50"
             >
-              <Mail className="h-4 w-4 text-slate-500" />
-              Gmail Sync
+              <Mail className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Gmail</span>
             </button>
-
             <button
               onClick={() => setIngestOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-emerald-700"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-zinc-800"
             >
-              <Plus className="h-4 w-4" />
-              Ingest Alerts / CSV
+              <Plus className="h-3.5 w-3.5" />
+              <span className="sm:hidden">Add</span>
+              <span className="hidden sm:inline">Add alerts</span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Toast */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 rounded-xl border border-slate-800 bg-slate-900 px-4 py-2.5 text-sm text-white shadow-lg">
+        <div className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full bg-zinc-900 px-4 py-2.5 text-sm text-white shadow-xl">
+          <BadgeCheck className="h-4 w-4 text-emerald-400" />
           {toast}
         </div>
       )}
 
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+      <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6">
         {error && (
-          <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
-            <p className="font-medium">Backend connection error</p>
-            <p className="mt-1 text-rose-700">
-              {error}. Make sure the FastAPI server is running on{" "}
-              <code className="rounded bg-rose-100 px-1 py-0.5 font-mono text-xs">http://localhost:8000</code>.
-            </p>
-          </div>
-        )}
-
-        {/* Empty State */}
-        {!loading && analytics && analytics.txn_count === 0 && analytics.available_months.length === 0 && (
-          <div className="rounded-2xl border border-dashed border-emerald-300 bg-white p-8 text-center shadow-sm">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
-              <Database className="h-6 w-6" />
-            </div>
-            <h2 className="mt-4 text-lg font-semibold text-slate-900">No transactions in Kharcha yet</h2>
-            <p className="mx-auto mt-1 max-w-md text-sm text-slate-500">
-              Load 3 months of synthetic Indian bank/UPI alerts (with a Food Delivery spike, recurring subscriptions,
-              and cross-channel dedupe) or paste your own alerts.
-            </p>
-            <div className="mt-5 flex justify-center gap-3">
-              <button
-                onClick={handleSeedDemo}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-emerald-700"
-              >
-                <Sparkles className="h-4 w-4" />
-                Load Demo Data
-              </button>
-              <button
-                onClick={() => setIngestOpen(true)}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-              >
-                <Upload className="h-4 w-4" />
-                Paste SMS / Upload CSV
-              </button>
+          <div className="flex items-start gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div>
+              <p className="font-medium">Can't reach the Kharcha backend</p>
+              <p className="mt-0.5 text-rose-700">
+                {error}. Start it with <code className="rounded bg-rose-100 px-1 font-mono text-xs">uv run uvicorn kharcha.api:app</code>.
+              </p>
             </div>
           </div>
         )}
 
-        {/* KPI Cards */}
-        {analytics && (analytics.txn_count > 0 || analytics.available_months.length > 0) && (
+        {loading && !insightsData && !error && <SkeletonDashboard />}
+
+        {!loading && analytics && !hasData && (
+          <EmptyState seeding={seeding} onSeed={handleSeedDemo} onIngest={() => setIngestOpen(true)} />
+        )}
+
+        {hasData && analytics && (
           <>
-            <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <KpiCard
-                label="Monthly Income"
-                value={formatINR(analytics.income)}
-                sub={`${analytics.txn_count} transactions in ${analytics.month}`}
-                tone="emerald"
-              />
-              <KpiCard
-                label="Total Spend"
-                value={formatINR(analytics.total_spend)}
-                sub={`Avoidable: ${formatINR(analytics.bucket_split.avoidable)} (${analytics.bucket_split.avoidable_pct}%)`}
-                tone="slate"
-              />
-              <KpiCard
-                label="Investments (SIP)"
-                value={formatINR(analytics.investments)}
-                sub="Excluded from spend"
-                tone="indigo"
-              />
-              <KpiCard
-                label="Net Savings"
-                value={formatINR(analytics.net_savings)}
-                sub={`${analytics.savings_rate_pct.toFixed(1)}% savings rate`}
-                tone={analytics.savings_rate_pct >= 20 ? "emerald" : "amber"}
-              />
-            </section>
-
-            {/* Needs / Wants / Avoidable Split Bar */}
-            <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-slate-900">Needs / Wants / Avoidable Split</h2>
-                <div className="flex flex-wrap gap-4 text-xs text-slate-600 tabular-nums">
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-full bg-slate-700" />
-                    Needs: {formatINR(analytics.bucket_split.needs)} ({analytics.bucket_split.needs_pct}%)
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-full bg-amber-400" />
-                    Wants: {formatINR(analytics.bucket_split.wants)} ({analytics.bucket_split.wants_pct}%)
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-full bg-rose-500" />
-                    Avoidable: {formatINR(analytics.bucket_split.avoidable)} ({analytics.bucket_split.avoidable_pct}%)
-                  </span>
-                </div>
-              </div>
-              <div className="mt-3 flex h-3 w-full overflow-hidden rounded-full bg-slate-100">
-                <div
-                  style={{ width: `${analytics.bucket_split.needs_pct}%` }}
-                  className="bg-slate-700 transition-all"
-                />
-                <div
-                  style={{ width: `${analytics.bucket_split.wants_pct}%` }}
-                  className="bg-amber-400 transition-all"
-                />
-                <div
-                  style={{ width: `${analytics.bucket_split.avoidable_pct}%` }}
-                  className="bg-rose-500 transition-all"
-                />
-              </div>
-            </section>
-
-            {/* Coach Insights + Ask Coach */}
-            <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-              <div className="space-y-3 lg:col-span-7">
-                <div className="flex items-center justify-between">
-                  <h2 className="flex items-center gap-2 text-base font-semibold text-slate-900">
-                    <Sparkles className="h-4 w-4 text-emerald-600" />
-                    Grounded Coach Insights
-                  </h2>
-                  <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-                    {insightsData?.coach_mode === "llm_grounded" ? "Sonnet + Fact Guard" : "Fact-Engineered"}
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 gap-3">
-                  {insightsData?.insights.map((ins) => (
-                    <div
-                      key={ins.id}
-                      className={`rounded-2xl border p-4 shadow-sm ${SEVERITY_STYLES[ins.severity] || SEVERITY_STYLES.info}`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                          {ins.title}
+            {/* Hero */}
+            <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              <div className="rounded-3xl border border-zinc-200/70 bg-white p-6 shadow-sm lg:col-span-8">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-medium text-zinc-500">
+                      {isAllMonths ? "All time" : monthLabel(analytics.month, "long")} · spent
+                    </p>
+                    <p className="mt-1 text-4xl font-semibold tracking-tight tabular-nums sm:text-5xl">
+                      {formatINR(analytics.total_spend)}
+                    </p>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                      {spendDeltaPct !== null && (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${
+                            spendDeltaPct > 0 ? "bg-orange-50 text-orange-700" : "bg-emerald-50 text-emerald-700"
+                          }`}
+                        >
+                          {spendDeltaPct > 0 ? <TrendingUp className="h-3 w-3" /> : <TrendingDown className="h-3 w-3" />}
+                          {spendDeltaPct > 0 ? "+" : ""}
+                          {spendDeltaPct}% vs last month
                         </span>
-                        {ins.severity === "warning" && <AlertTriangle className="h-4 w-4 text-amber-600" />}
-                        {ins.severity === "opportunity" && <TrendingUp className="h-4 w-4 text-emerald-600" />}
-                      </div>
-                      <p className="mt-1 text-sm font-semibold text-slate-900">{ins.headline}</p>
-                      <p className="mt-1 text-sm text-slate-600">{ins.detail}</p>
-                      {ins.assumption && (
-                        <p className="mt-2 text-xs text-slate-500">Assumption: {ins.assumption}</p>
                       )}
+                      <span className="text-zinc-500">
+                        {analytics.txn_count} transactions · investments of {formatINR(analytics.investments)} not
+                        counted as spend
+                      </span>
                     </div>
-                  ))}
+                  </div>
+                </div>
+
+                {trend.length > 1 && !isAllMonths ? (
+                  <div className="mt-8">
+                    <SpendTrendChart points={trend} selected={analytics.month} onSelect={setSelectedMonth} />
+                  </div>
+                ) : null}
+
+                <div className="mt-6 border-t border-zinc-100 pt-5">
+                  <SplitBar
+                    needs={analytics.bucket_split.needs}
+                    wants={analytics.bucket_split.wants}
+                    avoidable={analytics.bucket_split.avoidable}
+                  />
                 </div>
               </div>
 
-              {/* Ask Coach Box */}
-              <div className="flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm lg:col-span-5">
-                <div>
-                  <h2 className="flex items-center gap-2 text-base font-semibold text-slate-900">
-                    <MessageSquareText className="h-4 w-4 text-emerald-600" />
-                    Ask Kharcha Coach
-                  </h2>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Answers are strictly validated against computed analytics—never hallucinated math.
-                  </p>
-
-                  <div className="mt-3 flex flex-wrap gap-1.5">
-                    {QUICK_PROMPTS.map((qp) => (
-                      <button
-                        key={qp}
-                        type="button"
-                        onClick={() => handleAskCoach(qp)}
-                        className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700 hover:border-emerald-300 hover:bg-emerald-50"
-                      >
-                        {qp}
-                      </button>
-                    ))}
-                  </div>
-
-                  {coachReply && (
-                    <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5 text-sm">
-                      <p className="text-xs font-medium text-emerald-800">Q: {coachReply.question}</p>
-                      <p className="mt-1.5 leading-relaxed text-slate-800">{coachReply.answer}</p>
-                      <p className="mt-2 text-[11px] text-slate-500">
-                        Mode: {coachReply.mode} · Grounded: {coachReply.grounded ? "Verified" : "No"}
+              <div className="flex flex-col gap-5 lg:col-span-4">
+                <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-800 via-emerald-900 to-zinc-900 p-6 text-white shadow-lg shadow-emerald-950/20">
+                  <div className="pointer-events-none absolute -right-10 -top-10 h-40 w-40 rounded-full bg-emerald-400/20 blur-2xl" />
+                  <div className="relative flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm text-emerald-100/80">Net savings</p>
+                      <p className="mt-1 text-3xl font-semibold tracking-tight tabular-nums">
+                        {formatINR(analytics.net_savings)}
+                      </p>
+                      <p className="mt-1 text-xs text-emerald-100/70">
+                        from {formatINR(analytics.income)} income
                       </p>
                     </div>
+                    <RingMeter pct={analytics.savings_rate_pct} />
+                  </div>
+                  <div className="relative mt-5 grid grid-cols-2 gap-3">
+                    <div className="rounded-2xl bg-white/10 p-3 backdrop-blur">
+                      <p className="text-[11px] text-emerald-100/70">Invested</p>
+                      <p className="mt-0.5 text-sm font-semibold tabular-nums">{formatINR(analytics.investments)}</p>
+                    </div>
+                    <div className="rounded-2xl bg-white/10 p-3 backdrop-blur">
+                      <p className="text-[11px] text-emerald-100/70">Avoidable</p>
+                      <p className="mt-0.5 text-sm font-semibold tabular-nums">
+                        {formatINR(analytics.bucket_split.avoidable)}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {topSip && (
+                  <div className="flex-1 rounded-3xl border border-zinc-200/70 bg-white p-6 shadow-sm">
+                    <div className="flex items-center gap-2 text-sm font-medium text-zinc-500">
+                      <PiggyBank className="h-4 w-4 text-emerald-600" />
+                      If you invested it instead
+                    </div>
+                    <p className="mt-3 text-sm text-zinc-600">
+                      {topSip.label}: <span className="font-semibold text-zinc-900">{formatINR(topSip.monthly_amount)}/mo</span>
+                    </p>
+                    <div className="mt-3 grid grid-cols-2 gap-3">
+                      <div className="rounded-2xl bg-zinc-50 p-3">
+                        <p className="text-[11px] text-zinc-500">In 5 years</p>
+                        <p className="mt-0.5 text-lg font-semibold tabular-nums">{formatLakh(topSip.fv_5yr)}</p>
+                      </div>
+                      <div className="rounded-2xl bg-emerald-50 p-3">
+                        <p className="text-[11px] text-emerald-700">In 10 years</p>
+                        <p className="mt-0.5 text-lg font-semibold tabular-nums text-emerald-800">
+                          {formatLakh(topSip.fv_10yr)}
+                        </p>
+                      </div>
+                    </div>
+                    <p className="mt-3 text-[11px] text-zinc-400">{topSip.assumption}</p>
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Insights + Coach */}
+            <section className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
+              <div className="lg:col-span-7">
+                <div className="mb-3 flex items-center justify-between">
+                  <h2 className="flex items-center gap-2 text-base font-semibold">
+                    <Sparkles className="h-4 w-4 text-emerald-600" />
+                    What stands out
+                  </h2>
+                  <span className="hidden items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-500 ring-1 ring-zinc-200 sm:inline-flex">
+                    <ShieldCheck className="h-3 w-3 text-emerald-600" />
+                    Numbers computed, not generated
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {insightsData?.insights.map((ins, i, arr) => {
+                    const style = INSIGHT_STYLE[ins.severity] ?? INSIGHT_STYLE.info;
+                    const Icon = style.icon;
+                    return (
+                      <article
+                        key={ins.id}
+                        className={`group rounded-2xl border border-zinc-200/70 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${
+                          i === 0 || (i === arr.length - 1 && arr.length % 2 === 0) ? "sm:col-span-2" : ""
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <span className={`flex h-8 w-8 items-center justify-center rounded-xl ${style.tile}`}>
+                            <Icon className="h-4 w-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                              {style.label}
+                            </p>
+                            <p className="truncate text-xs font-medium text-zinc-500">{ins.title.replace("->", "→")}</p>
+                          </div>
+                        </div>
+                        <p className="mt-3 text-[15px] font-semibold leading-snug text-zinc-900">{ins.headline}</p>
+                        <p className="mt-1 text-sm leading-relaxed text-zinc-600">{ins.detail}</p>
+                        {ins.assumption && <p className="mt-2 text-[11px] text-zinc-400">Assumes {ins.assumption}</p>}
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex max-h-[640px] flex-col rounded-3xl border border-zinc-200/70 bg-white shadow-sm lg:sticky lg:top-20 lg:col-span-5">
+                <div className="border-b border-zinc-100 p-5">
+                  <h2 className="flex items-center gap-2 text-base font-semibold">
+                    <MessageSquareText className="h-4 w-4 text-emerald-600" />
+                    Ask your coach
+                  </h2>
+                  <p className="mt-0.5 text-xs text-zinc-500">
+                    Every figure in an answer is checked against your actual numbers.
+                  </p>
+                </div>
+
+                <div className="min-h-[180px] flex-1 space-y-4 overflow-y-auto p-5">
+                  {chat.length === 0 ? (
+                    <div className="flex flex-wrap gap-2">
+                      {QUICK_PROMPTS.map((qp) => (
+                        <button
+                          key={qp}
+                          type="button"
+                          onClick={() => handleAskCoach(qp)}
+                          className="rounded-full border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs text-zinc-700 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+                        >
+                          {qp}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    chat.map((turn, i) => (
+                      <div key={i} className="space-y-2">
+                        <div className="flex justify-end">
+                          <p className="max-w-[85%] rounded-2xl rounded-br-md bg-zinc-900 px-3.5 py-2 text-sm text-white">
+                            {turn.question}
+                          </p>
+                        </div>
+                        <div className="flex justify-start">
+                          <div className="max-w-[90%] rounded-2xl rounded-bl-md bg-zinc-100 px-3.5 py-2.5 text-sm leading-relaxed text-zinc-800">
+                            {turn.pending ? (
+                              <span className="inline-flex items-center gap-2 text-zinc-500">
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                Crunching your numbers…
+                              </span>
+                            ) : (
+                              <>
+                                {turn.answer?.answer}
+                                {turn.answer?.grounded && (
+                                  <span className="mt-1.5 flex items-center gap-1 text-[11px] text-emerald-700">
+                                    <ShieldCheck className="h-3 w-3" />
+                                    Verified against your data
+                                  </span>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    ))
                   )}
+                  <div ref={chatEndRef} />
                 </div>
 
                 <form
@@ -432,112 +614,145 @@ export default function Dashboard() {
                     e.preventDefault();
                     handleAskCoach();
                   }}
-                  className="mt-4 flex gap-2"
+                  className="border-t border-zinc-100 p-3"
                 >
-                  <input
-                    type="text"
-                    value={question}
-                    onChange={(e) => setQuestion(e.target.value)}
-                    placeholder="Ask about delivery spend, SIPs, spikes..."
-                    className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={askingCoach}
-                    className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
-                  >
-                    {askingCoach ? "..." : "Ask"}
-                  </button>
+                  {chat.length > 0 && (
+                    <div className="mb-2 flex gap-1.5 overflow-x-auto pb-1">
+                      {QUICK_PROMPTS.map((qp) => (
+                        <button
+                          key={qp}
+                          type="button"
+                          onClick={() => handleAskCoach(qp)}
+                          className="shrink-0 rounded-full border border-zinc-200 px-2.5 py-1 text-[11px] text-zinc-600 hover:bg-zinc-50"
+                        >
+                          {qp}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2 rounded-2xl border border-zinc-200 bg-zinc-50 p-1.5 pl-3.5 focus-within:border-emerald-400 focus-within:bg-white">
+                    <input
+                      type="text"
+                      value={question}
+                      onChange={(e) => setQuestion(e.target.value)}
+                      placeholder="Ask about delivery, SIPs, spikes…"
+                      className="flex-1 bg-transparent text-sm outline-none placeholder:text-zinc-400"
+                    />
+                    <button
+                      type="submit"
+                      aria-label="Ask"
+                      disabled={!question.trim()}
+                      className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-600 text-white transition hover:bg-emerald-700 disabled:bg-zinc-300"
+                    >
+                      <SendHorizontal className="h-4 w-4" />
+                    </button>
+                  </div>
                 </form>
               </div>
             </section>
 
-            {/* Category Breakdown + Recurring + SIP Table */}
-            <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-              {/* Category Chart */}
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm lg:col-span-7">
+            {/* Categories + Recurring */}
+            <section className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
+              <div className="rounded-3xl border border-zinc-200/70 bg-white p-6 shadow-sm lg:col-span-7">
                 <div className="flex items-center justify-between">
-                  <h2 className="text-base font-semibold text-slate-900">Category Breakdown</h2>
-                  {categoryFilter && (
+                  <h2 className="text-base font-semibold">Where it went</h2>
+                  {categoryFilter ? (
                     <button
                       onClick={() => setCategoryFilter("")}
-                      className="text-xs font-medium text-emerald-700 hover:underline"
+                      className="inline-flex items-center gap-1 rounded-full bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white"
                     >
-                      Clear filter ({categoryFilter})
+                      {categoryFilter}
+                      <X className="h-3 w-3" />
                     </button>
+                  ) : (
+                    <span className="text-[11px] text-zinc-400">Click a category to filter</span>
                   )}
                 </div>
-                <div className="mt-4 space-y-3">
+                <div className="mt-4 space-y-1">
                   {analytics.categories.map((cat) => {
-                    const widthPct = Math.max(4, Math.round((cat.amount / maxCatAmt) * 100));
-                    const isSpike = cat.delta_vs_avg_pct !== null && cat.delta_vs_avg_pct >= 25;
+                    const widthPct = Math.max(2, (cat.amount / maxCatAmt) * 100);
+                    const delta = cat.delta_vs_avg_pct;
+                    const active = categoryFilter === cat.category;
                     return (
                       <button
                         key={cat.category}
                         type="button"
-                        onClick={() =>
-                          setCategoryFilter((prev) => (prev === cat.category ? "" : cat.category))
-                        }
-                        className="block w-full text-left group"
+                        onClick={() => setCategoryFilter((prev) => (prev === cat.category ? "" : cat.category))}
+                        className={`block w-full rounded-xl px-3 py-2.5 text-left transition ${
+                          active ? "bg-zinc-100" : "hover:bg-zinc-50"
+                        }`}
                       >
-                        <div className="flex items-center justify-between text-sm">
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium text-slate-800 group-hover:text-emerald-700">
-                              {cat.category}
-                            </span>
+                        <div className="flex items-center justify-between gap-3 text-sm">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="truncate font-medium text-zinc-800">{cat.category}</span>
                             <span
-                              className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium uppercase ${BUCKET_STYLES[cat.bucket]}`}
+                              className={`rounded-full px-1.5 py-px text-[10px] font-medium capitalize ring-1 ring-inset ${BUCKET_PILL[cat.bucket]}`}
                             >
                               {cat.bucket}
                             </span>
-                            {isSpike && (
-                              <span className="rounded-md bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700">
-                                +{cat.delta_vs_avg_pct}% vs avg
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2.5">
+                            {delta !== null && Math.abs(delta) >= 15 && (
+                              <span
+                                className={`inline-flex items-center gap-0.5 text-[11px] font-medium tabular-nums ${
+                                  delta > 0 ? "text-orange-700" : "text-emerald-700"
+                                }`}
+                              >
+                                {delta > 0 ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownLeft className="h-3 w-3" />}
+                                {Math.abs(Math.round(delta))}%
                               </span>
                             )}
+                            <span className="w-20 text-right font-semibold tabular-nums">{formatINR(cat.amount)}</span>
                           </div>
-                          <span className="font-medium text-slate-900 tabular-nums">
-                            {formatINR(cat.amount)}{" "}
-                            <span className="text-xs text-slate-400">({cat.pct_of_spend}%)</span>
-                          </span>
                         </div>
-                        <div className="mt-1.5 h-2 w-full rounded-full bg-slate-100">
+                        <div className="mt-2 h-1.5 w-full rounded-full bg-zinc-100">
                           <div
                             style={{ width: `${widthPct}%` }}
-                            className={`h-2 rounded-full transition-all ${
-                              cat.bucket === "avoidable"
-                                ? "bg-rose-500"
-                                : cat.bucket === "wants"
-                                ? "bg-amber-400"
-                                : "bg-emerald-600"
-                            }`}
+                            className="h-1.5 rounded-full bg-zinc-800 transition-all duration-500"
                           />
                         </div>
                       </button>
                     );
                   })}
                 </div>
+                <p className="mt-3 px-3 text-[11px] text-zinc-400">Arrows compare with your average of previous months.</p>
               </div>
 
-              {/* Recurring & SIP Compounding */}
-              <div className="space-y-6 lg:col-span-5">
-                <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
-                  <h2 className="text-base font-semibold text-slate-900">Recurring & Subscriptions</h2>
-                  <div className="mt-3 divide-y divide-slate-100">
+              <div className="space-y-5 lg:col-span-5">
+                <div className="rounded-3xl border border-zinc-200/70 bg-white p-6 shadow-sm">
+                  <div className="flex items-center justify-between">
+                    <h2 className="flex items-center gap-2 text-base font-semibold">
+                      <Repeat className="h-4 w-4 text-zinc-400" />
+                      Recurring
+                    </h2>
+                    {analytics.recurring.length > 0 && (
+                      <span className="text-xs tabular-nums text-zinc-500">
+                        {formatLakh(analytics.recurring.reduce((s, r) => s + r.annual_run_rate, 0))}/yr
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-3 divide-y divide-zinc-100">
                     {analytics.recurring.length === 0 ? (
-                      <p className="text-sm text-slate-500">Need ≥2 months of data to detect recurring charges.</p>
+                      <p className="py-2 text-sm text-zinc-500">Needs at least 2 months of data to spot repeat charges.</p>
                     ) : (
-                      analytics.recurring.slice(0, 6).map((item) => (
-                        <div key={`${item.merchant}-${item.category}`} className="flex items-center justify-between py-2.5 text-sm">
-                          <div>
-                            <p className="font-medium text-slate-800">{item.merchant}</p>
-                            <p className="text-xs text-slate-500">
-                              {item.category} · {item.months_seen} months
+                      analytics.recurring.slice(0, 7).map((item, i) => (
+                        <div key={`${item.merchant}-${item.category}`} className="flex items-center gap-3 py-2.5">
+                          <span
+                            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
+                              MERCHANT_TINTS[i % MERCHANT_TINTS.length]
+                            }`}
+                          >
+                            {initials(item.merchant)}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium">{prettyMerchant(item.merchant)}</p>
+                            <p className="text-[11px] text-zinc-500">
+                              {item.category} · seen {item.months_seen} months
                             </p>
                           </div>
                           <div className="text-right tabular-nums">
-                            <p className="font-medium text-slate-900">{formatINR(item.avg_amount)}/mo</p>
-                            <p className="text-xs text-slate-400">{formatLakh(item.annual_run_rate)}/yr</p>
+                            <p className="text-sm font-semibold">{formatINR(item.avg_amount)}</p>
+                            <p className="text-[11px] text-zinc-400">{formatLakh(item.annual_run_rate)}/yr</p>
                           </div>
                         </div>
                       ))
@@ -545,183 +760,157 @@ export default function Dashboard() {
                   </div>
                 </div>
 
-                {analytics.sip_opportunities.length > 0 && (
-                  <div className="rounded-2xl border border-emerald-200 bg-white p-5 shadow-sm">
-                    <h2 className="text-base font-semibold text-slate-900">SIP Opportunity Cost (12% p.a.)</h2>
-                    <div className="mt-3 space-y-2.5">
+                {analytics.sip_opportunities.length > 1 && (
+                  <div className="rounded-3xl border border-zinc-200/70 bg-white p-6 shadow-sm">
+                    <h2 className="flex items-center gap-2 text-base font-semibold">
+                      <PiggyBank className="h-4 w-4 text-zinc-400" />
+                      Opportunity cost
+                    </h2>
+                    <div className="mt-3 space-y-2">
                       {analytics.sip_opportunities.map((opp) => (
-                        <div key={opp.label} className="rounded-xl bg-emerald-50/60 p-3 text-sm">
-                          <div className="flex items-center justify-between">
-                            <span className="font-medium text-slate-800">{opp.label}</span>
-                            <span className="font-semibold text-emerald-700 tabular-nums">
-                              {formatINR(opp.monthly_amount)}/mo
-                            </span>
+                        <div key={opp.label} className="flex items-center justify-between rounded-2xl bg-zinc-50 px-3.5 py-3">
+                          <div>
+                            <p className="text-sm font-medium">{opp.label}</p>
+                            <p className="text-[11px] tabular-nums text-zinc-500">{formatINR(opp.monthly_amount)}/mo</p>
                           </div>
-                          <p className="mt-1 text-xs text-slate-600 tabular-nums">
-                            5-yr SIP: <strong>{formatLakh(opp.fv_5yr)}</strong> · 10-yr SIP:{" "}
-                            <strong>{formatLakh(opp.fv_10yr)}</strong>
-                          </p>
+                          <div className="text-right">
+                            <p className="text-sm font-semibold tabular-nums text-emerald-700">{formatLakh(opp.fv_10yr)}</p>
+                            <p className="text-[11px] text-zinc-400">in 10 yrs</p>
+                          </div>
                         </div>
                       ))}
                     </div>
+                    <p className="mt-3 text-[11px] text-zinc-400">SIP at 12% p.a., compounded monthly.</p>
                   </div>
                 )}
               </div>
             </section>
 
-            {/* Transactions Table + Fix-a-tag */}
-            <section className="rounded-2xl border border-slate-200/80 bg-white shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-5">
+            {/* Transactions */}
+            <section className="rounded-3xl border border-zinc-200/70 bg-white shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 p-6 pb-4">
                 <div>
-                  <h2 className="text-base font-semibold text-slate-900">Transactions (Click category to fix-a-tag)</h2>
-                  <p className="text-xs text-slate-500">
-                    Re-tagging a merchant saves a rule so future alerts auto-categorize automatically.
+                  <h2 className="text-base font-semibold">Transactions</h2>
+                  <p className="mt-0.5 text-xs text-zinc-500">
+                    Wrong category? Change it. Kharcha remembers the merchant for next time.
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search merchant or ref..."
-                      className="rounded-xl border border-slate-200 py-1.5 pl-9 pr-3 text-sm focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-                  <button
-                    onClick={() => loadData()}
-                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Refresh
-                  </button>
+                <div className="relative w-full sm:w-64">
+                  <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-400" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search merchant or ref"
+                    className="w-full rounded-full border border-zinc-200 bg-zinc-50 py-2 pl-9 pr-3 text-sm outline-none transition focus:border-emerald-400 focus:bg-white"
+                  />
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm">
-                  <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-                    <tr>
-                      <th className="px-5 py-3">Date</th>
-                      <th className="px-5 py-3">Merchant</th>
-                      <th className="px-5 py-3">Channel / Sources</th>
-                      <th className="px-5 py-3">Category (Fix-a-tag)</th>
-                      <th className="px-5 py-3 text-right">Amount</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {transactions.map((txn) => (
-                      <tr key={txn.id} className="hover:bg-slate-50/70">
-                        <td className="whitespace-nowrap px-5 py-3 text-xs text-slate-500 tabular-nums">
-                          {txn.occurred_at.slice(0, 10)}
-                        </td>
-                        <td className="px-5 py-3">
-                          <div className="flex items-center gap-2">
-                            {txn.direction === "credit" ? (
-                              <ArrowDownLeft className="h-4 w-4 text-emerald-600" />
-                            ) : (
-                              <ArrowUpRight className="h-4 w-4 text-slate-400" />
-                            )}
-                            <div>
-                              <p className="font-medium text-slate-900">{txn.merchant || "Unknown"}</p>
-                              {txn.ref && <p className="font-mono text-[11px] text-slate-400">Ref {txn.ref}</p>}
-                            </div>
-                          </div>
-                        </td>
-                        <td className="px-5 py-3">
-                          <div className="flex flex-wrap items-center gap-1">
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium uppercase text-slate-600">
-                              {txn.channel}
-                            </span>
-                            {txn.sources.map((src) => (
-                              <span
-                                key={src}
-                                className="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700"
-                              >
-                                {src}
-                              </span>
-                            ))}
-                          </div>
-                        </td>
-                        <td className="px-5 py-3">
-                          <div className="flex items-center gap-1.5">
-                            <select
-                              aria-label={`Category for ${txn.merchant || txn.id}`}
-                              value={txn.category}
-                              onChange={(e) => handleFixTag(txn.id, e.target.value)}
-                              className={`rounded-lg border px-2 py-1 text-xs font-medium focus:outline-none ${BUCKET_STYLES[txn.bucket]}`}
-                            >
-                              {categories.map((c) => (
-                                <option key={c.name} value={c.name}>
-                                  {c.name}
-                                </option>
-                              ))}
-                            </select>
-                            {txn.category_source === "user" && (
-                              <span className="text-[10px] font-medium text-emerald-700">remembered</span>
-                            )}
-                          </div>
-                        </td>
-                        <td
-                          className={`whitespace-nowrap px-5 py-3 text-right font-semibold tabular-nums ${
-                            txn.direction === "credit" ? "text-emerald-700" : "text-slate-900"
-                          }`}
-                        >
-                          {txn.direction === "credit" ? "+" : "-"}
-                          {formatINR(txn.amount)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              {transactions.length === 0 ? (
+                <p className="px-6 pb-8 text-sm text-zinc-500">No transactions match.</p>
+              ) : (
+                <div className="pb-3">
+                  {groupedTxns.map((g) => (
+                    <div key={g.day}>
+                      <p className="sticky top-[57px] z-10 border-y border-zinc-100 bg-zinc-50/95 px-6 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 backdrop-blur">
+                        {dayLabel(g.day)}
+                      </p>
+                      {g.items.map((txn) => (
+                        <TxnRow key={txn.id} txn={txn} categories={categories} onFixTag={handleFixTag} />
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
+
+            <footer className="pb-4 pt-2 text-center text-[11px] text-zinc-400">
+              Kharcha · regex first, LLM fallback · code computes, LLM explains
+            </footer>
           </>
         )}
       </main>
 
-      {/* Ingest Modal */}
       {ingestOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900">Ingest Bank / UPI Alerts or CSV</h3>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/40 p-4 backdrop-blur-sm"
+          onClick={() => setIngestOpen(false)}
+        >
+          <div className="w-full max-w-xl rounded-3xl bg-white p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-lg font-semibold">Add transactions</h3>
+                <p className="mt-0.5 text-sm text-zinc-500">Paste bank SMS / email alerts, or upload a statement.</p>
+              </div>
               <button
                 onClick={() => setIngestOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                aria-label="Close"
+                className="rounded-full p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
-            <form onSubmit={handlePasteSubmit} className="mt-4 space-y-3">
-              <label className="block text-xs font-medium text-slate-600">
-                Paste SMS / Email Alert(s) (one per line or blank-line separated)
-              </label>
-              <textarea
-                rows={5}
-                value={pasteText}
-                onChange={(e) => setPasteText(e.target.value)}
-                placeholder="Rs.450.00 spent on HDFC Bank Card x4821 at SWIGGY on 2026-12-16:20:15:32."
-                className="w-full rounded-xl border border-slate-200 p-3 font-mono text-xs focus:border-emerald-500 focus:outline-none"
-              />
-              <div className="flex items-center justify-between gap-3">
-                <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">
-                  <Upload className="h-4 w-4 text-slate-500" />
-                  Upload Bank Statement CSV
-                  <input type="file" accept=".csv,text/csv" onChange={handleCsvUpload} className="hidden" />
-                </label>
-
+            <div className="mt-5 grid grid-cols-2 gap-1 rounded-2xl bg-zinc-100 p-1">
+              {(
+                [
+                  ["paste", "Paste alerts", ClipboardPaste],
+                  ["csv", "Upload CSV", FileSpreadsheet],
+                ] as const
+              ).map(([key, label, Icon]) => (
                 <button
-                  type="submit"
-                  disabled={ingesting || !pasteText.trim()}
-                  className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                  key={key}
+                  onClick={() => setIngestTab(key)}
+                  className={`inline-flex items-center justify-center gap-2 rounded-xl py-2 text-sm font-medium transition ${
+                    ingestTab === key ? "bg-white text-zinc-900 shadow-sm" : "text-zinc-500 hover:text-zinc-700"
+                  }`}
                 >
-                  {ingesting ? "Ingesting..." : "Extract & Tag"}
+                  <Icon className="h-4 w-4" />
+                  {label}
                 </button>
-              </div>
-            </form>
+              ))}
+            </div>
+
+            {ingestTab === "paste" ? (
+              <form onSubmit={handlePasteSubmit} className="mt-4 space-y-3">
+                <textarea
+                  rows={7}
+                  value={pasteText}
+                  onChange={(e) => setPasteText(e.target.value)}
+                  placeholder="One alert per line, or separate them with a blank line"
+                  className="w-full resize-none rounded-2xl border border-zinc-200 bg-zinc-50 p-3.5 font-mono text-xs leading-relaxed outline-none transition focus:border-emerald-400 focus:bg-white"
+                />
+                <div className="flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setPasteText(SAMPLE_ALERTS)}
+                    className="text-xs font-medium text-emerald-700 hover:underline"
+                  >
+                    Try sample alerts
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={ingesting || !pasteText.trim()}
+                    className="inline-flex items-center gap-2 rounded-full bg-zinc-900 px-5 py-2 text-sm font-medium text-white transition hover:bg-zinc-800 disabled:opacity-40"
+                  >
+                    {ingesting && <Loader2 className="h-4 w-4 animate-spin" />}
+                    Extract & tag
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <label className="mt-4 flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-zinc-200 bg-zinc-50 px-6 py-10 text-center transition hover:border-emerald-300 hover:bg-emerald-50/40">
+                {ingesting ? (
+                  <Loader2 className="h-8 w-8 animate-spin text-emerald-600" />
+                ) : (
+                  <Upload className="h-8 w-8 text-zinc-400" />
+                )}
+                <p className="mt-3 text-sm font-medium">Choose a bank statement CSV</p>
+                <p className="mt-1 text-xs text-zinc-500">HDFC, ICICI, SBI, Axis and most bank exports work</p>
+                <input type="file" accept=".csv,text/csv" onChange={handleCsvUpload} className="hidden" />
+              </label>
+            )}
           </div>
         </div>
       )}
@@ -729,29 +918,145 @@ export default function Dashboard() {
   );
 }
 
-function KpiCard({
-  label,
-  value,
-  sub,
-  tone,
+function TxnRow({
+  txn,
+  categories,
+  onFixTag,
 }: {
-  label: string;
-  value: string;
-  sub: string;
-  tone: "emerald" | "slate" | "indigo" | "amber";
+  txn: TransactionRecord;
+  categories: CategoryOption[];
+  onFixTag: (id: number, category: string) => void;
 }) {
-  const accent = {
-    emerald: "text-emerald-700",
-    slate: "text-slate-900",
-    indigo: "text-indigo-700",
-    amber: "text-amber-700",
-  }[tone];
-
+  const credit = txn.direction === "credit";
   return (
-    <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
-      <p className="text-xs font-medium uppercase tracking-wider text-slate-500">{label}</p>
-      <p className={`mt-2 text-2xl font-bold tracking-tight tabular-nums ${accent}`}>{value}</p>
-      <p className="mt-1 text-xs text-slate-500">{sub}</p>
+    <div className="group flex items-center gap-3 px-6 py-3 transition hover:bg-zinc-50/80">
+      <span
+        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
+          credit ? "bg-emerald-100 text-emerald-700" : "bg-zinc-100 text-zinc-600"
+        }`}
+      >
+        {initials(txn.merchant)}
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium text-zinc-900">{prettyMerchant(txn.merchant)}</p>
+        <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-zinc-400">
+          <span className="uppercase">{txn.channel}</span>
+          <span>·</span>
+          <span>via {txn.sources.join(" + ")}</span>
+          {txn.sources.length > 1 && (
+            <span className="rounded-full bg-emerald-50 px-1.5 text-emerald-700">merged</span>
+          )}
+          {txn.ref && <span className="hidden font-mono sm:inline">· {txn.ref}</span>}
+        </p>
+      </div>
+      <div className="relative hidden sm:block">
+        <select
+          aria-label={`Category for ${txn.merchant || `transaction ${txn.id}`}`}
+          value={txn.category}
+          onChange={(e) => onFixTag(txn.id, e.target.value)}
+          className={`cursor-pointer appearance-none rounded-full py-1 pl-2.5 pr-6 text-[11px] font-medium ring-1 ring-inset outline-none transition hover:brightness-95 ${
+            BUCKET_PILL[txn.bucket]
+          }`}
+        >
+          {categories.map((c) => (
+            <option key={c.name} value={c.name}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+        <ChevronDown className="pointer-events-none absolute right-1.5 top-1.5 h-3 w-3 opacity-60" />
+      </div>
+      {txn.category_source === "user" && (
+        <span title="Category remembered from your correction" className="hidden text-emerald-600 sm:block">
+          <BadgeCheck className="h-4 w-4" />
+        </span>
+      )}
+      <p
+        className={`w-24 shrink-0 text-right text-sm font-semibold tabular-nums ${
+          credit ? "text-emerald-700" : "text-zinc-900"
+        }`}
+      >
+        {credit ? "+" : "−"}
+        {formatINR(txn.amount)}
+      </p>
+    </div>
+  );
+}
+
+function EmptyState({
+  seeding,
+  onSeed,
+  onIngest,
+}: {
+  seeding: boolean;
+  onSeed: () => void;
+  onIngest: () => void;
+}) {
+  const steps = [
+    { icon: Mail, title: "Collect", body: "Bank SMS, Gmail alerts or a statement CSV. Duplicates across sources merge." },
+    { icon: Sparkles, title: "Understand", body: "Each alert is parsed and tagged. Fix a tag once and it sticks." },
+    { icon: PiggyBank, title: "Act", body: "See spikes, subscriptions and what that spend becomes as a SIP." },
+  ];
+  return (
+    <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-900 via-emerald-950 to-zinc-950 px-6 py-14 text-white shadow-xl sm:px-12">
+      <div className="pointer-events-none absolute -right-24 -top-24 h-72 w-72 rounded-full bg-emerald-500/20 blur-3xl" />
+      <div className="pointer-events-none absolute -bottom-32 left-10 h-72 w-72 rounded-full bg-teal-400/10 blur-3xl" />
+      <div className="relative max-w-2xl">
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-emerald-100 ring-1 ring-white/15">
+          <ShieldCheck className="h-3.5 w-3.5" />
+          Runs locally · read-only
+        </span>
+        <h1 className="mt-5 text-4xl font-semibold tracking-tight sm:text-5xl">
+          Know where every rupee goes.
+        </h1>
+        <p className="mt-4 max-w-xl text-base leading-relaxed text-emerald-100/80">
+          Kharcha reads your bank and UPI alerts, sorts the spending, and coaches you with real numbers, like what
+          your food delivery habit would be worth as a 10-year SIP.
+        </p>
+        <div className="mt-8 flex flex-wrap gap-3">
+          <button
+            onClick={onSeed}
+            disabled={seeding}
+            className="inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-zinc-900 shadow-lg transition hover:bg-emerald-50 disabled:opacity-70"
+          >
+            {seeding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4 text-emerald-600" />}
+            Explore with demo data
+          </button>
+          <button
+            onClick={onIngest}
+            className="inline-flex items-center gap-2 rounded-full bg-white/10 px-5 py-2.5 text-sm font-semibold text-white ring-1 ring-white/20 transition hover:bg-white/15"
+          >
+            <Upload className="h-4 w-4" />
+            Add my own alerts
+          </button>
+        </div>
+      </div>
+      <div className="relative mt-12 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        {steps.map(({ icon: Icon, title, body }, i) => (
+          <div key={title} className="rounded-2xl bg-white/[0.06] p-4 ring-1 ring-white/10">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-white/10">
+                <Icon className="h-3.5 w-3.5" />
+              </span>
+              <span className="text-[11px] font-medium text-emerald-200/70">Step {i + 1}</span>
+            </div>
+            <p className="mt-3 text-sm font-semibold">{title}</p>
+            <p className="mt-1 text-xs leading-relaxed text-emerald-100/70">{body}</p>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function SkeletonDashboard() {
+  return (
+    <div className="animate-pulse space-y-5">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <div className="h-96 rounded-3xl bg-zinc-200/60 lg:col-span-8" />
+        <div className="h-96 rounded-3xl bg-zinc-200/60 lg:col-span-4" />
+      </div>
+      <div className="h-64 rounded-3xl bg-zinc-200/60" />
     </div>
   );
 }

@@ -53,6 +53,8 @@ _MERCHANT_PATTERNS = [
         re.I,
     ),
     re.compile(r"\btowards\s+(.+?)(?:\.\s*(?:Avl|Clear|Bal|Ref)|\.|$)", re.I),
+    # card with date first: "on 10-Dec-26 at AMAZON PAY. Avl Lmt ..."
+    re.compile(r"\bat\s+([A-Za-z0-9][\w &'-]*?)(?:\.\s|\.$|\s+Avl\b|$)", re.I),
     re.compile(r"\bby\s+((?:NEFT|IMPS|RTGS)[-/ ].+?)(?:\.|\s+on\b|$)", re.I),
 ]
 

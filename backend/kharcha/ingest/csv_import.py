@@ -18,6 +18,8 @@ from kharcha.models import Direction, IngestOutcome, ParsedTxn, RawAlert, Source
 from kharcha.store import KharchaStore
 
 _UPI_NARRATION = re.compile(r"UPI/(?:P2M|P2A)/(\d{10,16})/([^/]+)", re.I)
+# Matches the VPA inside statement narrations, e.g. HDFC "UPI-ZOMATO-zomato@hdfcbank-HDFC0000001-123..."
+_NARRATION_VPA = re.compile(r"([A-Za-z0-9._]+@[A-Za-z][A-Za-z0-9]+)")
 
 
 def parse_pasted_alerts(text: str, received_at: datetime | None = None) -> list[RawAlert]:
@@ -68,6 +70,11 @@ def _parse_money(raw: str | None) -> Decimal | None:
 
 
 def _extract_csv_merchant(narration: str) -> str | None:
+    # Prefer the VPA so statement rows share a merchant key with SMS/email alerts
+    # (lets remembered corrections and rules apply across sources).
+    vpa = _NARRATION_VPA.search(narration)
+    if vpa and narration.upper().startswith("UPI"):
+        return vpa.group(1).lower()
     m = _UPI_NARRATION.search(narration)
     if m:
         return _clean_merchant(m.group(2))

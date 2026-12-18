@@ -267,3 +267,14 @@ def test_mcp_server_tools(tmp_path: Path, monkeypatch):
     ans = mcp_server.ask_coach("What are my recurring subscriptions?", month="2026-12")
     assert ans["grounded"] is True
 
+
+
+def test_csv_upi_narration_uses_vpa_as_merchant():
+    from kharcha.categorize import normalize_merchant
+    from kharcha.ingest.csv_import import _extract_csv_merchant
+
+    merchant = _extract_csv_merchant("UPI-ZOMATO-zomato@hdfcbank-HDFC0000001-123456789012-UPI")
+    assert merchant == "zomato@hdfcbank"
+    # Same key as the SMS parser's VPA, so remembered corrections apply across sources.
+    assert normalize_merchant(merchant) == normalize_merchant("zomato@hdfcbank")
+    assert _extract_csv_merchant("SALARY ACME") == "SALARY ACME"

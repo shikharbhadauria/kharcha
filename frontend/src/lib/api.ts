@@ -160,6 +160,8 @@ export const kharchaApi = {
   getCategories: () => apiFetch<CategoryOption[]>("/categories"),
   getInsights: (month?: string) =>
     apiFetch<InsightsResponse>(`/insights${month ? `?month=${encodeURIComponent(month)}` : ""}`),
+  getAnalytics: (month?: string) =>
+    apiFetch<AnalyticsSummary>(`/analytics${month ? `?month=${encodeURIComponent(month)}` : ""}`),
   getTransactions: (params: { month?: string; category?: string; q?: string }) => {
     const sp = new URLSearchParams();
     if (params.month) sp.set("month", params.month);

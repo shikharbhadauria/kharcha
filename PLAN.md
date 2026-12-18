@@ -50,6 +50,24 @@ Public demo runs on synthetic seed data. Real data stays local / per-user. Store
 | 9 (10 Dec) | MCP server, deploy, README with eval numbers + architecture diagram |
 | 10 (11 Dec) | Buffer, demo video, Razorpay form (submit by 12 Dec) |
 
+## Status (health check, 16 Dec 2026)
+
+Built and working end to end (verified locally): `/ingest` (SMS/Gmail/paste/CSV), regex parser + LLM fallback,
+cross-source dedupe, categorizer with remembered fix-a-tag rules, analytics, grounded coach, Next.js dashboard,
+MCP server (stdio). 26 tests pass; regex-only eval 40/42 txns (the 2 misses are free-form alerts meant for the LLM fallback).
+
+Fixed in this check:
+- MCP server crashed on import: `mcp` resolves to 2.x, where `FastMCP` became `MCPServer`. Now imports either.
+- `uv.lock` was stale (missing `anthropic`, `mcp`, …); regenerated.
+- Card alerts with the date before the merchant ("on 10-Dec-26 at AMAZON PAY. Avl Lmt…") saved with no merchant.
+- CSV UPI narrations ("UPI-ZOMATO-zomato@hdfcbank-…") used the whole narration as merchant, so fix-a-tag rules
+  didn't carry across CSV and SMS. Now uses the VPA.
+
+Not done vs plan:
+- `agent/graph.py` is a hand-rolled LangGraph-style graph; `langgraph` is not a dependency.
+- Not deployed (no live Vercel/Render URL); Render uses SQLite in `/tmp` (resets on restart), not Postgres.
+- Demo video and Razorpay submission: deadline (12 Dec) has passed; check whether it was submitted.
+
 ## Status (handoff, 2 Dec 2026)
 
 **Done**

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from mcp.server.fastmcp import FastMCP
+try:  # mcp >= 2.0 renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import MCPServer
+except ImportError:  # pragma: no cover - mcp 1.x
+    from mcp.server.fastmcp import FastMCP as MCPServer
 
 from kharcha.agent.coach import answer_coach_question, generate_insights
 from kharcha.store import KharchaStore
 
-mcp = FastMCP("kharcha")
+mcp = MCPServer("kharcha")
 
 
 def _store() -> KharchaStore:

@@ -11,6 +11,11 @@ NOW = datetime(2026, 12, 2, 12, 0)
 # Synthetic alerts modelled on common Indian bank formats (no real account data).
 CASES = [
     (
+        "INR 1,299.00 spent on ICICI Bank Card XX4455 on 01-Dec-26 at AMAZON PAY. Avl Lmt: INR 50,000",
+        dict(amount="1299.00", direction=Direction.DEBIT, merchant="AMAZON PAY", channel=Channel.CARD,
+             account_last4="4455", date=datetime(2026, 12, 1)),
+    ),
+    (
         "Rs.450.00 spent on HDFC Bank Card x4821 at SWIGGY on 2026-12-01:20:15:32. Not You? Call 18002586161",
         dict(amount="450.00", direction=Direction.DEBIT, merchant="SWIGGY", channel=Channel.CARD,
              account_last4="4821", date=datetime(2026, 12, 1, 20, 15, 32)),
