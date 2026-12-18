@@ -32,12 +32,31 @@ import {
   CoachAnswer,
   CoachInsight,
   InsightsResponse,
+  Me,
   TransactionRecord,
   formatINR,
   formatLakh,
   kharchaApi,
 } from "@/lib/api";
 import { MonthPoint, RingMeter, SpendTrendChart, SplitBar, monthLabel } from "@/components/charts";
+import { AccountMenu, NotificationsBell } from "@/components/AccountMenus";
+
+const TOOL_LABELS: Record<string, string> = {
+  get_month_summary: "month summary",
+  get_transactions: "transactions",
+  compare_months: "month comparison",
+  get_recurring: "recurring charges",
+  sip_future_value: "SIP projection",
+  calculate: "calculation",
+};
+
+function stepLabel(step: { tool: string; input: Record<string, unknown> }): string {
+  const base = TOOL_LABELS[step.tool] ?? step.tool;
+  const detail = [step.input.category, step.input.merchant, step.input.month, step.input.expression]
+    .filter((v) => typeof v === "string" && v)
+    .join(", ");
+  return detail ? `${base} (${detail})` : base;
+}
 
 const BUCKET_PILL: Record<Bucket, string> = {
   needs: "bg-blue-50 text-blue-700 ring-blue-200",
@@ -102,7 +121,14 @@ interface ChatTurn {
   pending?: boolean;
 }
 
-export default function Dashboard() {
+interface DashboardProps {
+  me: Me;
+  onMeChange: (me: Me) => void;
+  refreshMe: () => Promise<void>;
+  onSignOut: () => void;
+}
+
+export default function Dashboard({ me, onMeChange, refreshMe, onSignOut }: DashboardProps) {
   const [selectedMonth, setSelectedMonth] = useState<string>("");
   const [insightsData, setInsightsData] = useState<InsightsResponse | null>(null);
   const [trend, setTrend] = useState<MonthPoint[]>([]);
@@ -191,7 +217,7 @@ export default function Dashboard() {
       const res = await kharchaApi.seedDemo(false);
       showToast(`Loaded demo data: ${res.created} transactions, ${res.deduped} duplicates merged.`);
       setSelectedMonth("");
-      await loadData("");
+      await Promise.all([loadData(""), refreshMe()]);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Failed to load demo data");
     } finally {
@@ -199,15 +225,56 @@ export default function Dashboard() {
     }
   };
 
-  const handleSyncGmail = async () => {
+  const [syncing, setSyncing] = useState<boolean>(false);
+
+  const handleConnectGmail = async () => {
     try {
-      const res = await kharchaApi.syncGmail();
-      showToast(res.configured ? res.message : "Gmail isn't connected yet. Add OAuth credentials on the backend.");
-      if (res.created > 0) await loadData();
+      const { url } = await kharchaApi.gmailConnectUrl();
+      window.location.href = url;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Gmail sync failed");
+      showToast(err instanceof Error ? err.message : "Couldn't start Gmail connection");
     }
   };
+
+  const runSync = useCallback(
+    async (force: boolean) => {
+      setSyncing(true);
+      try {
+        const res = await kharchaApi.sync(force);
+        if (res.gmail) {
+          if (force || res.gmail.created > 0) showToast(res.gmail.message);
+          if (res.gmail.created > 0) {
+            setSelectedMonth("");
+            await loadData("");
+          }
+        }
+        if (res.gmail || res.watcher) await refreshMe();
+      } catch (err) {
+        if (force) showToast(err instanceof Error ? err.message : "Gmail sync failed");
+      } finally {
+        setSyncing(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [refreshMe]
+  );
+
+  const handleGmailButton = () => (me.gmail_connected ? runSync(true) : handleConnectGmail());
+
+  // Sync on open (the server skips it if it synced in the last couple of minutes) + one-off flash messages.
+  const syncedOnOpen = useRef(false);
+  useEffect(() => {
+    const flash = sessionStorage.getItem("kharcha.flash");
+    const flashError = sessionStorage.getItem("kharcha.flashError");
+    sessionStorage.removeItem("kharcha.flash");
+    sessionStorage.removeItem("kharcha.flashError");
+    if (flashError) showToast(flashError);
+    if (syncedOnOpen.current || !me.gmail_connected) return;
+    syncedOnOpen.current = true;
+    if (flash === "gmail-connected") showToast("Gmail connected. Looking for bank alerts…");
+    runSync(flash === "gmail-connected");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [me.gmail_connected]);
 
   const handleFixTag = async (txnId: number, newCategory: string) => {
     try {
@@ -243,7 +310,7 @@ export default function Dashboard() {
       setPasteText("");
       setIngestOpen(false);
       setSelectedMonth("");
-      await loadData("");
+      await Promise.all([loadData(""), refreshMe()]);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Paste ingest failed");
     } finally {
@@ -260,7 +327,7 @@ export default function Dashboard() {
       showToast(`Imported ${res.total} rows: ${res.created} added, ${res.deduped} duplicates.`);
       setIngestOpen(false);
       setSelectedMonth("");
-      await loadData("");
+      await Promise.all([loadData(""), refreshMe()]);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "CSV upload failed");
     } finally {
@@ -357,12 +424,13 @@ export default function Dashboard() {
               </div>
             )}
             <button
-              onClick={handleSyncGmail}
-              title="Sync bank alerts from Gmail"
-              className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-sm transition hover:bg-zinc-50"
+              onClick={handleGmailButton}
+              disabled={syncing}
+              title={me.gmail_connected ? "Check Gmail for new bank alerts" : "Connect Gmail (read-only)"}
+              className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-sm transition hover:bg-zinc-50 disabled:opacity-70"
             >
-              <Mail className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Gmail</span>
+              {syncing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Mail className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">{me.gmail_connected ? (syncing ? "Syncing" : "Sync") : "Connect Gmail"}</span>
             </button>
             <button
               onClick={() => setIngestOpen(true)}
@@ -372,6 +440,23 @@ export default function Dashboard() {
               <span className="sm:hidden">Add</span>
               <span className="hidden sm:inline">Add alerts</span>
             </button>
+            <NotificationsBell
+              unread={me.unread_notifications}
+              onRead={() => onMeChange({ ...me, unread_notifications: 0 })}
+            />
+            <AccountMenu
+              me={me}
+              onMeChange={onMeChange}
+              onSignOut={onSignOut}
+              onConnectGmail={handleConnectGmail}
+              onDataChanged={() => {
+                setChat([]);
+                setSelectedMonth("");
+                loadData("");
+                refreshMe();
+              }}
+              notify={showToast}
+            />
           </div>
         </div>
       </header>
@@ -388,10 +473,8 @@ export default function Dashboard() {
           <div className="flex items-start gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div>
-              <p className="font-medium">Can't reach the Kharcha backend</p>
-              <p className="mt-0.5 text-rose-700">
-                {error}. Start it with <code className="rounded bg-rose-100 px-1 font-mono text-xs">uv run uvicorn kharcha.api:app</code>.
-              </p>
+              <p className="font-medium">Something went wrong loading your data</p>
+              <p className="mt-0.5 text-rose-700">{error}</p>
             </div>
           </div>
         )}
@@ -399,7 +482,12 @@ export default function Dashboard() {
         {loading && !insightsData && !error && <SkeletonDashboard />}
 
         {!loading && analytics && !hasData && (
-          <EmptyState seeding={seeding} onSeed={handleSeedDemo} onIngest={() => setIngestOpen(true)} />
+          <EmptyState
+            seeding={seeding}
+            onSeed={handleSeedDemo}
+            onIngest={() => setIngestOpen(true)}
+            onConnectGmail={me.gmail_connected ? undefined : handleConnectGmail}
+          />
         )}
 
         {hasData && analytics && (
@@ -593,10 +681,15 @@ export default function Dashboard() {
                             ) : (
                               <>
                                 {turn.answer?.answer}
+                                {turn.answer?.mode === "agent" && turn.answer.steps.length > 0 && (
+                                  <span className="mt-2 block text-[11px] leading-relaxed text-zinc-500">
+                                    Looked up: {turn.answer.steps.filter((st) => st.ok).map(stepLabel).join(" · ")}
+                                  </span>
+                                )}
                                 {turn.answer?.grounded && (
                                   <span className="mt-1.5 flex items-center gap-1 text-[11px] text-emerald-700">
                                     <ShieldCheck className="h-3 w-3" />
-                                    Verified against your data
+                                    {turn.answer?.mode === "agent" ? "Every number checked against your data" : "Verified against your data"}
                                   </span>
                                 )}
                               </>
@@ -987,10 +1080,12 @@ function EmptyState({
   seeding,
   onSeed,
   onIngest,
+  onConnectGmail,
 }: {
   seeding: boolean;
   onSeed: () => void;
   onIngest: () => void;
+  onConnectGmail?: () => void;
 }) {
   const steps = [
     { icon: Mail, title: "Collect", body: "Bank SMS, Gmail alerts or a statement CSV. Duplicates across sources merge." },
@@ -1004,7 +1099,7 @@ function EmptyState({
       <div className="relative max-w-2xl">
         <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 text-xs font-medium text-emerald-100 ring-1 ring-white/15">
           <ShieldCheck className="h-3.5 w-3.5" />
-          Runs locally · read-only
+          Read-only · private to you
         </span>
         <h1 className="mt-5 text-4xl font-semibold tracking-tight sm:text-5xl">
           Know where every rupee goes.
@@ -1014,6 +1109,15 @@ function EmptyState({
           your food delivery habit would be worth as a 10-year SIP.
         </p>
         <div className="mt-8 flex flex-wrap gap-3">
+          {onConnectGmail && (
+            <button
+              onClick={onConnectGmail}
+              className="inline-flex items-center gap-2 rounded-full bg-emerald-400 px-5 py-2.5 text-sm font-semibold text-emerald-950 shadow-lg transition hover:bg-emerald-300"
+            >
+              <Mail className="h-4 w-4" />
+              Connect Gmail
+            </button>
+          )}
           <button
             onClick={onSeed}
             disabled={seeding}

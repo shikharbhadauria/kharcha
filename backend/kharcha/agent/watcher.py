@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import statistics
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel
@@ -57,7 +57,7 @@ def find_signals(store: KharchaStore) -> list[Signal]:
                 kind="spike",
                 title=f"{spike.category} is up {spike.increase_pct:.0f}% this month",
                 body=(
-                    f"You've spent {format_inr(spike.current_amount)} on {spike.category} in {summary.month}, "
+                    f"You've spent {format_inr(spike.current_amount)} on {spike.category} in {_month_name(summary.month)}, "
                     f"against a usual {format_inr(spike.baseline_avg)}. That's {format_inr(spike.extra_amount)} extra."
                 ),
                 severity="warning",
@@ -190,6 +190,13 @@ def run_watcher(store: KharchaStore, *, llm: LLMProvider | None = None) -> Watch
         if note:
             sent.append(note)
     return WatcherResult(mode="deterministic", signals=len(signals), notifications=sent)
+
+
+def _month_name(month: str) -> str:
+    try:
+        return datetime.strptime(month, "%Y-%m").strftime("%B")
+    except ValueError:
+        return month
 
 
 def _numbers(values: dict[str, Any]) -> list[float]:

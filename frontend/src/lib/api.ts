@@ -100,13 +100,54 @@ export interface TransactionRecord {
   category_source: string;
 }
 
+export interface AgentStep {
+  tool: string;
+  input: Record<string, unknown>;
+  ok: boolean;
+}
+
 export interface CoachAnswer {
   month: string;
   question: string;
   answer: string;
   numbers_used: Record<string, unknown>;
   grounded: boolean;
-  mode: string;
+  mode: "agent" | "llm_grounded" | "deterministic" | string;
+  steps: AgentStep[];
+}
+
+export interface Me {
+  id: string;
+  email: string | null;
+  name: string | null;
+  is_guest: boolean;
+  gmail_connected: boolean;
+  gmail_email: string | null;
+  gmail_last_sync_at: string | null;
+  sms_forward_url: string;
+  unread_notifications: number;
+}
+
+export interface AppNotification {
+  id: number;
+  title: string;
+  body: string;
+  severity: "info" | "warning" | "opportunity" | "positive" | string;
+  source: string;
+  created_at: string;
+  read: boolean;
+}
+
+export interface AuthConfig {
+  google_enabled: boolean;
+  guest_enabled: boolean;
+  llm_provider: string;
+}
+
+export interface SyncResponse {
+  gmail: GmailSyncResult | null;
+  watcher: { mode: string; signals: number; notifications: AppNotification[] } | null;
+  skipped_reason: string | null;
 }
 
 export interface BatchIngestResponse {
@@ -125,16 +166,41 @@ export interface GmailSyncResult {
   message: string;
 }
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+export const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
+
+const TOKEN_KEY = "kharcha.session";
+export const SIGNED_OUT_EVENT = "kharcha:signed-out";
+
+export const session = {
+  get: (): string | null => (typeof window === "undefined" ? null : window.localStorage.getItem(TOKEN_KEY)),
+  set: (token: string) => window.localStorage.setItem(TOKEN_KEY, token),
+  clear: () => window.localStorage.removeItem(TOKEN_KEY),
+};
+
+export class ApiError extends Error {
+  constructor(message: string, public status: number) {
+    super(message);
+  }
+}
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    cache: "no-store",
-  });
+  const token = session.get();
+  const headers = new Headers(init?.headers);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const res = await fetch(`${API_BASE}${path}`, { ...init, headers, cache: "no-store" });
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `Request failed (${res.status})`);
+    if (res.status === 401 && token) {
+      session.clear();
+      window.dispatchEvent(new Event(SIGNED_OUT_EVENT));
+    }
+    let message = `Request failed (${res.status})`;
+    try {
+      const body = await res.json();
+      if (typeof body?.detail === "string") message = body.detail;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new ApiError(message, res.status);
   }
   return res.json() as Promise<T>;
 }
@@ -194,7 +260,18 @@ export const kharchaApi = {
       body: form,
     });
   },
-  syncGmail: () => apiFetch<GmailSyncResult>("/ingest/gmail", { method: "POST" }),
+  authConfig: () => apiFetch<AuthConfig>("/auth/config"),
+  guestLogin: () => apiFetch<{ token: string; user: Me }>("/auth/guest", { method: "POST" }),
+  googleLoginUrl: () => `${API_BASE}/auth/google/login`,
+  gmailConnectUrl: () => apiFetch<{ url: string }>("/auth/google/gmail", { method: "POST" }),
+  me: () => apiFetch<Me>("/me"),
+  deleteAccount: () => apiFetch<{ status: string }>("/me", { method: "DELETE" }),
+  clearData: () => apiFetch<{ status: string }>("/me/data/clear", { method: "POST" }),
+  disconnectGmail: () => apiFetch<Me>("/me/gmail/disconnect", { method: "POST" }),
+  rotateSmsToken: () => apiFetch<Me>("/me/sms-token/rotate", { method: "POST" }),
+  sync: (force = false) => apiFetch<SyncResponse>(`/sync?force=${force}`, { method: "POST" }),
+  notifications: () => apiFetch<AppNotification[]>("/notifications"),
+  markNotificationsRead: () => apiFetch<{ status: string }>("/notifications/read", { method: "POST" }),
   askCoach: (question: string, month?: string) =>
     apiFetch<CoachAnswer>("/coach/ask", {
       method: "POST",
