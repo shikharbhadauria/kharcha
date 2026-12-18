@@ -11,3 +11,5 @@ node_modules/
 tsconfig.tsbuildinfo
 next-env.d.ts
 data/private/
+.vercel
+.env.local

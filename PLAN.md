@@ -63,7 +63,7 @@ Built, tested and pushed:
 - **Deploy:** `render.yaml`, Vercel (root `frontend`), Neon, GitHub Actions cron. Steps are in DEPLOY.md.
 
 Not done / next:
-- Not deployed yet. It needs the owner's Neon, Render, Vercel and Google Cloud accounts (DEPLOY.md).
+- Deployed 18 Dec 2026: frontend https://kharcha-shikhar.vercel.app (Vercel project `kharcha`, deployed with the CLI from `frontend/`; Vercel's GitHub link had expired, so pushes don't auto-deploy the frontend yet), API https://kharcha-api-23wh.onrender.com (Render blueprint, Singapore, auto-deploys from `main`), Neon project `kharcha` (Singapore), Google Cloud project `kharcha-518110` (OAuth app in Testing mode). Cron secrets are set in GitHub.
 - Isolation is enforced in app code. Postgres row-level security is not enabled yet.
 - No LLM key configured, so the agent paths are tested with scripted providers and mocked APIs, not live models.
 - Google Testing mode limits Gmail access to 7 days per grant and 100 test users. Going public needs restricted-scope verification.
